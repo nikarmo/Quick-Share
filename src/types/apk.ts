@@ -54,16 +54,3 @@ export interface ReceivedApkRecord {
   android13Notes: string[];
   parseError?: string;
 }
-
-export interface NativeAppConfig {
-  appName: string;
-  packageId: string;
-  targetSdk: 33 | 34 | 35 | 36;
-  handleActionSend: boolean;
-  handleActionSendMultiple: boolean;
-  handleActionView: boolean;
-  verifySha256: boolean;
-  archiveToDownloads: boolean;
-  autoLaunchInstaller: boolean;
-  postCompletionNotification: boolean;
-}
