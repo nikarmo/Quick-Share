@@ -2,34 +2,105 @@ package dev.quickapk.receiver
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.IntentCompat
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
     private val worker = Executors.newSingleThreadExecutor()
+    private lateinit var server: LocalApkServer
+    private lateinit var quickShareEmulator: QuickShareEmulator
+
+    private lateinit var quickShareStatusView: TextView
+    private lateinit var urlView: TextView
+    private lateinit var qrImageView: ImageView
     private lateinit var statusView: TextView
+    private lateinit var autoInstallCheck: CheckBox
     private lateinit var listContainer: LinearLayout
     private var pendingInstallAfterPermission: SavedApk? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildRootView())
+
+        // 1. Start Google Quick Share LAN Receiver Emulator (_FC9F5ED42C8A._tcp.)
+        quickShareEmulator = QuickShareEmulator(
+            context = this,
+            deviceName = "Car Radio",
+            onStatus = { msg ->
+                runOnUiThread {
+                    quickShareStatusView.text = msg
+                }
+            },
+            onFileReceived = { saved ->
+                val all = ApkStore.listSaved(this)
+                runOnUiThread {
+                    statusView.text = "Received ${saved.displayName} via Quick Share!"
+                    renderList(all)
+                    if (autoInstallCheck.isChecked) {
+                        launchInstaller(saved)
+                    }
+                }
+            }
+        )
+        quickShareEmulator.start()
+
+        // 2. Start Backup Local Wi-Fi / Hotspot QR Code HTTP Receiver
+        server = LocalApkServer(
+            context = this,
+            onApkReceived = { saved ->
+                val all = ApkStore.listSaved(this)
+                runOnUiThread {
+                    statusView.text = "Received ${saved.displayName} over Wi-Fi!"
+                    renderList(all)
+                    if (autoInstallCheck.isChecked) {
+                        launchInstaller(saved)
+                    }
+                }
+            },
+            onUploadProgress = { name, received, total ->
+                val pct = ((received * 100) / total.coerceAtLeast(1L)).toInt()
+                runOnUiThread {
+                    statusView.text = "Receiving $name ($pct%)..."
+                }
+            }
+        )
+        server.start()
+
+        updateConnectionBanner()
         refreshList()
         handleIncomingIntent(intent)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        if (::quickShareEmulator.isInitialized) {
+            quickShareEmulator.stop()
+        }
+        if (::server.isInitialized) {
+            server.stop()
+        }
+        worker.shutdownNow()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -40,6 +111,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        updateConnectionBanner()
         val pending = pendingInstallAfterPermission
         if (pending != null && packageManager.canRequestPackageInstalls()) {
             pendingInstallAfterPermission = null
@@ -60,7 +132,7 @@ class MainActivity : Activity() {
             }
         }
         if (uris.isNotEmpty()) {
-            importUris(uris.distinct(), autoInstallFirst = false)
+            importUris(uris.distinct())
         }
     }
 
@@ -79,11 +151,11 @@ class MainActivity : Activity() {
             else -> emptyList()
         }
         if (uris.isEmpty()) return
-        importUris(uris, autoInstallFirst = false)
+        importUris(uris)
     }
 
-    private fun importUris(uris: List<Uri>, autoInstallFirst: Boolean) {
-        statusView.text = "Receiving ${uris.size} APK file(s)..."
+    private fun importUris(uris: List<Uri>) {
+        statusView.text = "Importing ${uris.size} APK file(s)..."
         worker.execute {
             val saved = uris.mapNotNull { uri ->
                 runCatching { ApkStore.importFromUri(this, uri) }.getOrNull()
@@ -93,18 +165,38 @@ class MainActivity : Activity() {
                 if (saved.isEmpty()) {
                     statusView.text = "Could not read incoming APK."
                 } else {
-                    statusView.text = if (saved.size == 1) {
-                        "Received ${saved.first().displayName}"
-                    } else {
-                        "Received ${saved.size} APKs"
-                    }
-                    if (autoInstallFirst) {
+                    statusView.text = "Received ${saved.first().displayName}"
+                    if (autoInstallCheck.isChecked) {
                         launchInstaller(saved.first())
                     }
                 }
                 renderList(all)
             }
         }
+    }
+
+    private fun updateConnectionBanner() {
+        val ip = LocalApkServer.getLocalIpv4Address()
+        if (ip == null) {
+            urlView.text = "Connect radio to your phone's hotspot (no internet needed)"
+            qrImageView.visibility = View.GONE
+            return
+        }
+        val url = "http://$ip:${server.port}"
+        urlView.text = url
+        qrImageView.visibility = View.VISIBLE
+        qrImageView.setImageBitmap(generateQrBitmap(url, dp(170)))
+    }
+
+    private fun generateQrBitmap(content: String, sizePx: Int): Bitmap {
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx)
+        val bmp = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.RGB_565)
+        for (x in 0 until sizePx) {
+            for (y in 0 until sizePx) {
+                bmp.setPixel(x, y, if (matrix.get(x, y)) Color.BLACK else Color.WHITE)
+            }
+        }
+        return bmp
     }
 
     private fun refreshList() {
@@ -146,7 +238,7 @@ class MainActivity : Activity() {
         startActivity(ApkStore.buildInstallIntent(this, apk.file))
     }
 
-    private fun shareViaQuickShare(apk: SavedApk) {
+    private fun shareViaSystem(apk: SavedApk) {
         startActivity(ApkStore.buildShareIntent(this, apk))
     }
 
@@ -189,31 +281,113 @@ class MainActivity : Activity() {
         }
 
         val subtitle = TextView(this).apply {
-            text = "Offline Quick Share APK receiver for Android 13+"
+            text = "Emulates a Quick Share target on this radio + offline Wi-Fi QR upload."
             textSize = 14f
             setTextColor(Color.parseColor("#475569"))
-            setPadding(0, dp(4), 0, dp(16))
+            setPadding(0, dp(4), 0, dp(14))
+        }
+
+        // Card 1: Quick Share Target Emulator
+        val qsCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(12) }
+        }
+
+        val qsHeading = TextView(this).apply {
+            text = "Quick Share Receiver (Emulated)"
+            textSize = 16f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+
+        quickShareStatusView = TextView(this).apply {
+            text = "Starting Quick Share broadcast..."
+            textSize = 13f
+            setTextColor(Color.parseColor("#15803D"))
+            setPadding(0, dp(4), 0, dp(6))
+        }
+
+        val qsHint = TextView(this).apply {
+            text = "Connect this radio to your phone's hotspot (no internet needed), then tap Share → Quick Share on your phone and pick \"Car Radio\"."
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+        }
+
+        qsCard.addView(qsHeading)
+        qsCard.addView(quickShareStatusView)
+        qsCard.addView(qsHint)
+
+        // Card 2: Direct Offline QR Upload Fallback
+        val receiveCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = cardBackground()
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        }
+
+        val qrHeading = TextView(this).apply {
+            text = "Direct Wi-Fi Upload (Fallback if phone doesn't see Quick Share)"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0F172A"))
+        }
+
+        urlView = TextView(this).apply {
+            text = "Starting local receiver..."
+            textSize = 16f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#15803D"))
+            setPadding(0, dp(6), 0, dp(10))
+        }
+
+        qrImageView = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(170), dp(170)).apply {
+                gravity = Gravity.START
+                bottomMargin = dp(10)
+            }
+        }
+
+        autoInstallCheck = CheckBox(this).apply {
+            text = "Open Android installer automatically when an .apk arrives"
+            isChecked = true
+            textSize = 13f
+            setTextColor(Color.parseColor("#0F172A"))
+            setPadding(dp(4), 0, 0, dp(10))
         }
 
         val actionRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, dp(16))
+            setPadding(0, dp(2), 0, 0)
         }
+        actionRow.addView(createButton("Refresh Network", primary = true) {
+            updateConnectionBanner()
+            if (::quickShareEmulator.isInitialized) {
+                quickShareEmulator.reannounce()
+            }
+            refreshList()
+        })
+        actionRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(10), 1) })
+        actionRow.addView(createButton("Pick .apk", primary = false) { openApkPicker() })
 
-        val pickButton = createButton("Pick .apk", primary = true) { openApkPicker() }
-        val refreshButton = createButton("Refresh", primary = false) { refreshList() }
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(10), 1)
-        }
-        actionRow.addView(pickButton)
-        actionRow.addView(spacer)
-        actionRow.addView(refreshButton)
+        receiveCard.addView(qrHeading)
+        receiveCard.addView(urlView)
+        receiveCard.addView(qrImageView)
+        receiveCard.addView(autoInstallCheck)
+        receiveCard.addView(actionRow)
 
         statusView = TextView(this).apply {
-            text = "Send an .apk via Quick Share or tap Pick .apk."
+            text = "Waiting for incoming .apk files..."
             textSize = 13f
             setTextColor(Color.parseColor("#334155"))
-            setPadding(0, 0, 0, dp(14))
+            setPadding(0, 0, 0, dp(10))
         }
 
         listContainer = LinearLayout(this).apply {
@@ -222,7 +396,8 @@ class MainActivity : Activity() {
 
         container.addView(title)
         container.addView(subtitle)
-        container.addView(actionRow)
+        container.addView(qsCard)
+        container.addView(receiveCard)
         container.addView(statusView)
         container.addView(listContainer)
 
@@ -244,11 +419,11 @@ class MainActivity : Activity() {
         listContainer.removeAllViews()
         if (apks.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "No received APKs yet.\n\nShare any .apk via Quick Share and choose QuickAPK, or tap Pick .apk to load from Downloads/Quick Share."
-                textSize = 14f
+                text = "No received APKs yet. Files sent via Quick Share or Wi-Fi will appear here."
+                textSize = 13f
                 setTextColor(Color.parseColor("#64748B"))
                 background = cardBackground()
-                setPadding(dp(16), dp(20), dp(16), dp(20))
+                setPadding(dp(16), dp(16), dp(16), dp(16))
             }
             listContainer.addView(empty)
             return
@@ -272,7 +447,7 @@ class MainActivity : Activity() {
                 setTextColor(Color.parseColor("#0F172A"))
             }
 
-            val sizeMb = String.format("%.2f MB", apk.sizeBytes / (1024.0 * 1024.0))
+            val sizeMb = String.format(Locale.US, "%.2f MB", apk.sizeBytes / (1024.0 * 1024.0))
             val metaText = buildString {
                 append(apk.packageName ?: "Unknown package")
                 if (!apk.versionName.isNullOrBlank()) {
@@ -298,21 +473,16 @@ class MainActivity : Activity() {
             val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             row1.addView(createButton("Install", primary = true) { launchInstaller(apk) })
             row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            row1.addView(createButton("Quick Share", primary = false) { shareViaQuickShare(apk) })
-
-            val row2 = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(8), 0, 0)
-            }
-            row2.addView(createButton("Save Copy", primary = false) { saveToDownloads(apk) })
-            row2.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
-            row2.addView(createButton("Delete", primary = false, destructive = true) { deleteApk(apk) })
+            row1.addView(createButton("Share", primary = false) { shareViaSystem(apk) })
+            row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+            row1.addView(createButton("Save Copy", primary = false) { saveToDownloads(apk) })
+            row1.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+            row1.addView(createButton("Delete", primary = false, destructive = true) { deleteApk(apk) })
 
             card.addView(nameView)
             card.addView(metaView)
             card.addView(hashView)
             card.addView(row1)
-            card.addView(row2)
             listContainer.addView(card)
         }
     }
@@ -326,8 +496,8 @@ class MainActivity : Activity() {
         text = label
         isAllCaps = false
         textSize = 13f
-        minimumHeight = dp(44)
-        minHeight = dp(44)
+        minimumHeight = dp(46)
+        minHeight = dp(46)
         setPadding(dp(14), dp(8), dp(14), dp(8))
         val bg = GradientDrawable().apply {
             cornerRadius = dp(10).toFloat()

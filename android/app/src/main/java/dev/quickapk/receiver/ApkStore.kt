@@ -30,11 +30,17 @@ object ApkStore {
     private fun storageDir(context: Context): File =
         File(context.filesDir, "received_apks").apply { mkdirs() }
 
-    fun importFromUri(context: Context, uri: Uri): SavedApk {
-        val rawName = resolveDisplayName(context, uri)
+    fun createDestinationFile(context: Context, rawName: String): File {
         val displayName = if (rawName.endsWith(".apk", ignoreCase = true)) rawName else "$rawName.apk"
         val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        val destFile = File(storageDir(context), "${System.currentTimeMillis()}_$safeName")
+        return File(storageDir(context), "${System.currentTimeMillis()}_$safeName")
+    }
+
+    fun inspectSavedFile(context: Context, file: File): SavedApk = inspectFile(context, file)
+
+    fun importFromUri(context: Context, uri: Uri): SavedApk {
+        val rawName = resolveDisplayName(context, uri)
+        val destFile = createDestinationFile(context, rawName)
 
         context.contentResolver.openInputStream(uri)?.use { input ->
             destFile.outputStream().use { output ->
