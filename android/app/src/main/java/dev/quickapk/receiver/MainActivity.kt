@@ -9,11 +9,13 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -34,6 +36,7 @@ class MainActivity : Activity() {
     private lateinit var quickShareStatusView: TextView
     private lateinit var urlView: TextView
     private lateinit var qrImageView: ImageView
+    private lateinit var downloadUrlInput: EditText
     private lateinit var statusView: TextView
     private lateinit var autoInstallCheck: CheckBox
     private lateinit var listContainer: LinearLayout
@@ -255,6 +258,43 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun downloadApkFromUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) {
+            Toast.makeText(this, "Enter an APK URL first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        statusView.text = "Downloading from $trimmed..."
+        worker.execute {
+            val result = runCatching {
+                ApkStore.downloadFromUrl(this, trimmed) { received, total ->
+                    runOnUiThread {
+                        statusView.text = if (total > 0) {
+                            val pct = ((received * 100) / total).toInt().coerceIn(0, 100)
+                            "Downloading from URL ($pct%)..."
+                        } else {
+                            val mb = String.format(Locale.US, "%.2f MB", received / (1024.0 * 1024.0))
+                            "Downloading from URL ($mb)..."
+                        }
+                    }
+                }
+            }
+            val all = ApkStore.listSaved(this)
+            runOnUiThread {
+                result.onSuccess { saved ->
+                    downloadUrlInput.text?.clear()
+                    statusView.text = "Downloaded ${saved.displayName}"
+                    renderList(all)
+                    if (autoInstallCheck.isChecked) {
+                        launchInstaller(saved)
+                    }
+                }.onFailure { err ->
+                    statusView.text = "Download failed: ${err.message ?: "check URL and Wi-Fi"}"
+                }
+            }
+        }
+    }
+
     private fun deleteApk(apk: SavedApk) {
         worker.execute {
             ApkStore.delete(apk)
@@ -334,10 +374,17 @@ class MainActivity : Activity() {
         }
 
         val qrHeading = TextView(this).apply {
-            text = "Direct Wi-Fi Upload (Fallback if phone doesn't see Quick Share)"
+            text = "Fallback Wi-Fi URL (Send or Download)"
             textSize = 14f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#0F172A"))
+        }
+
+        val qrHint = TextView(this).apply {
+            text = "Open this URL on the other phone or radio to upload .apk files or download any APK (including QuickAPK itself) directly from the browser."
+            textSize = 12f
+            setTextColor(Color.parseColor("#475569"))
+            setPadding(0, dp(4), 0, dp(4))
         }
 
         urlView = TextView(this).apply {
@@ -345,7 +392,7 @@ class MainActivity : Activity() {
             textSize = 16f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#15803D"))
-            setPadding(0, dp(6), 0, dp(10))
+            setPadding(0, dp(4), 0, dp(10))
         }
 
         qrImageView = ImageView(this).apply {
@@ -354,6 +401,36 @@ class MainActivity : Activity() {
                 bottomMargin = dp(10)
             }
         }
+
+        downloadUrlInput = EditText(this).apply {
+            hint = "Paste URL to download .apk (e.g. http://192.168.43.1:8080/quickapk.apk)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            textSize = 13f
+            setSingleLine(true)
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#F8FAFC"))
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val urlRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(10) }
+        }
+        urlRow.addView(downloadUrlInput)
+        urlRow.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+        urlRow.addView(createButton("Download", primary = true) {
+            downloadApkFromUrl(downloadUrlInput.text?.toString().orEmpty())
+        })
 
         autoInstallCheck = CheckBox(this).apply {
             text = "Open Android installer automatically when an .apk arrives"
@@ -378,8 +455,10 @@ class MainActivity : Activity() {
         actionRow.addView(createButton("Pick .apk", primary = false) { openApkPicker() })
 
         receiveCard.addView(qrHeading)
+        receiveCard.addView(qrHint)
         receiveCard.addView(urlView)
         receiveCard.addView(qrImageView)
+        receiveCard.addView(urlRow)
         receiveCard.addView(autoInstallCheck)
         receiveCard.addView(actionRow)
 

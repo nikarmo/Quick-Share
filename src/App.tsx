@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, PackageCheck, Search, Share2, Upload } from 'lucide-react';
+import { Download, FolderOpen, PackageCheck, Search, Share2, Upload } from 'lucide-react';
 import type { ApkIntakeSource, ReceivedApkRecord } from './types/apk';
 import { createTestSampleApk, formatBytes, parseApkBuffer } from './lib/apkParser';
 import {
@@ -59,6 +59,7 @@ export default function App() {
   const [intakeNotice, setIntakeNotice] = useState<string | null>(null);
   const [shareFeedback, setShareFeedback] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [downloadUrl, setDownloadUrl] = useState('');
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
@@ -234,6 +235,50 @@ export default function App() {
     const dropped = Array.from(e.dataTransfer.files || []);
     if (dropped.length > 0) {
       void ingestFiles(dropped, 'manual-pick');
+    }
+  };
+
+  const handleDownloadFromUrl = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = downloadUrl.trim();
+    if (!trimmed) return;
+    const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+
+    setIngesting(true);
+    setIntakeNotice(null);
+    setShareFeedback(null);
+    try {
+      const response = await fetch(normalized);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+      const buffer = await response.arrayBuffer();
+      const rawName = decodeURIComponent(
+        new URL(response.url || normalized).pathname.split('/').pop() || 'downloaded.apk'
+      );
+      const fileName = rawName.toLowerCase().endsWith('.apk') ? rawName : `${rawName}.apk`;
+      const parsed = await parseApkBuffer(buffer, {
+        fileName,
+        lastModified: Date.now(),
+        source: 'manual-pick',
+      });
+      await saveApkToVault(parsed, buffer);
+      const refreshed = await listVaultRecords();
+      setRecords(refreshed);
+      setSelectedId(parsed.id);
+      setDownloadUrl('');
+      setIntakeNotice(`Downloaded ${parsed.fileName} from URL.`);
+    } catch {
+      const a = document.createElement('a');
+      a.href = normalized;
+      a.download = '';
+      a.rel = 'noopener noreferrer';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setIntakeNotice('Started direct browser download from URL.');
+    } finally {
+      setIngesting(false);
     }
   };
 
@@ -471,6 +516,31 @@ export default function App() {
                   Open Quick Share Folder
                 </button>
               </div>
+
+              <form
+                onSubmit={(e) => {
+                  void handleDownloadFromUrl(e);
+                }}
+                className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-4"
+              >
+                <input
+                  type="text"
+                  inputMode="url"
+                  value={downloadUrl}
+                  onChange={(e) => setDownloadUrl(e.target.value)}
+                  placeholder="Fallback: paste http://... URL to download .apk"
+                  aria-label="Fallback URL to download APK"
+                  className="min-h-[42px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:bg-white focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={ingesting || !downloadUrl.trim()}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Download
+                </button>
+              </form>
             </div>
 
             {/* Received APK Queue */}

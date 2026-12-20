@@ -12,6 +12,9 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLDecoder
 import java.security.MessageDigest
 
 data class SavedApk(
@@ -49,6 +52,93 @@ object ApkStore {
         } ?: error("Could not read incoming APK stream")
 
         return inspectFile(context, destFile)
+    }
+
+    fun getOwnApkFile(context: Context): File? {
+        val path = context.applicationInfo?.sourceDir ?: return null
+        val file = File(path)
+        return if (file.isFile && file.canRead()) file else null
+    }
+
+    fun downloadFromUrl(
+        context: Context,
+        rawUrl: String,
+        onProgress: (receivedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): SavedApk {
+        val trimmed = rawUrl.trim()
+        val normalized = if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            trimmed
+        } else {
+            "http://$trimmed"
+        }
+
+        val url = URL(normalized)
+        val protocol = url.protocol.lowercase()
+        if (protocol != "http" && protocol != "https") {
+            error("Only http:// or https:// URLs are supported")
+        }
+
+        val conn = (url.openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            requestMethod = "GET"
+        }
+
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                error("Server returned HTTP $code")
+            }
+
+            val contentDisposition = conn.getHeaderField("Content-Disposition")
+            val headerName = parseFilenameFromDisposition(contentDisposition)
+            val pathName = conn.url.path
+                ?.substringAfterLast('/')
+                ?.takeIf { it.isNotBlank() }
+                ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+            val fileName = headerName ?: pathName ?: "downloaded.apk"
+
+            val totalBytes = conn.contentLengthLong
+            val destFile = createDestinationFile(context, fileName)
+            try {
+                conn.inputStream.use { input ->
+                    destFile.outputStream().use { output ->
+                        val buffer = ByteArray(64 * 1024)
+                        var received = 0L
+                        var lastReported = 0L
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            received += read
+                            if (received - lastReported >= 256 * 1024 || (totalBytes > 0 && received >= totalBytes)) {
+                                lastReported = received
+                                onProgress(received, totalBytes)
+                            }
+                        }
+                    }
+                }
+                if (destFile.length() <= 0L) {
+                    destFile.delete()
+                    error("Downloaded file was empty")
+                }
+                return inspectFile(context, destFile)
+            } catch (e: Exception) {
+                destFile.delete()
+                throw e
+            }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseFilenameFromDisposition(header: String?): String? {
+        if (header.isNullOrBlank()) return null
+        val match = Regex("""filename="?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE).find(header)
+        return match?.groupValues?.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
     }
 
     fun listSaved(context: Context): List<SavedApk> {
