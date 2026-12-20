@@ -1,8 +1,6 @@
-name: Deploy QuickAPK PWA to GitHub Pages
+name: Deploy QuickAPK Web Preview to GitHub Pages
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
