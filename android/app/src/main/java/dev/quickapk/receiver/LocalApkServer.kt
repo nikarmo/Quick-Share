@@ -115,10 +115,16 @@ class LocalApkServer(
                         json.toByteArray(StandardCharsets.UTF_8)
                     )
                 }
-                method == "GET" && pathOnly == "/quickapk.apk" -> {
+                (method == "GET" || method == "HEAD") && pathOnly == "/quickapk.apk" -> {
                     val ownApk = ApkStore.getOwnApkFile(context)
                     if (ownApk != null) {
-                        streamFileResponse(output, ownApk, "QuickAPK.apk")
+                        streamFileResponse(
+                            output,
+                            ownApk,
+                            "QuickAPK.apk",
+                            "application/vnd.android.package-archive",
+                            headOnly = method == "HEAD"
+                        )
                     } else {
                         writeResponse(
                             output,
@@ -129,7 +135,7 @@ class LocalApkServer(
                         )
                     }
                 }
-                method == "GET" && pathOnly.startsWith("/download/") -> {
+                (method == "GET" || method == "HEAD") && pathOnly.startsWith("/download/") -> {
                     val encodedName = pathOnly.removePrefix("/download/")
                     val requestedName = runCatching {
                         URLDecoder.decode(encodedName, "UTF-8")
@@ -140,14 +146,20 @@ class LocalApkServer(
                         null
                     }
                     if (match != null && match.file.isFile) {
-                        streamFileResponse(output, match.file, match.displayName)
+                        streamFileResponse(
+                            output,
+                            match.file,
+                            match.displayName,
+                            match.mimeType,
+                            headOnly = method == "HEAD"
+                        )
                     } else {
                         writeResponse(
                             output,
                             404,
                             "Not Found",
                             "text/plain; charset=utf-8",
-                            "APK not found".toByteArray(StandardCharsets.UTF_8)
+                            "File not found".toByteArray(StandardCharsets.UTF_8)
                         )
                     }
                 }
@@ -172,9 +184,9 @@ class LocalApkServer(
 
     private fun buildFilesJson(): String {
         val files = ApkStore.listSaved(context)
-        val items = files.joinToString(",") { apk ->
-            val encodedFile = URLEncoder.encode(apk.file.name, "UTF-8").replace("+", "%20")
-            """{"name":"${escapeJson(apk.displayName)}","packageName":"${escapeJson(apk.packageName ?: "")}","size":${apk.sizeBytes},"url":"/download/$encodedFile"}"""
+        val items = files.joinToString(",") { item ->
+            val encodedFile = URLEncoder.encode(item.file.name, "UTF-8").replace("+", "%20")
+            """{"name":"${escapeJson(item.displayName)}","packageName":"${escapeJson(item.packageName ?: "")}","isApk":${item.isApk},"badge":"${escapeJson(item.extensionBadge)}","mimeType":"${escapeJson(item.mimeType)}","size":${item.sizeBytes},"url":"/download/$encodedFile"}"""
         }
         val hasOwnApk = ApkStore.getOwnApkFile(context) != null
         return """{"hasOwnApk":$hasOwnApk,"files":[$items]}"""
@@ -186,11 +198,17 @@ class LocalApkServer(
         .replace("\n", "\\n")
         .replace("\r", "\\r")
 
-    private fun streamFileResponse(output: OutputStream, file: File, downloadName: String) {
+    private fun streamFileResponse(
+        output: OutputStream,
+        file: File,
+        downloadName: String,
+        contentType: String,
+        headOnly: Boolean = false,
+    ) {
         val safeDownloadName = downloadName.replace(Regex("""["\r\n\\/]"""), "_")
         val header = buildString {
             append("HTTP/1.1 200 OK\r\n")
-            append("Content-Type: application/vnd.android.package-archive\r\n")
+            append("Content-Type: $contentType\r\n")
             append("Content-Length: ${file.length()}\r\n")
             append("Content-Disposition: attachment; filename=\"$safeDownloadName\"\r\n")
             append("Cache-Control: no-store\r\n")
@@ -198,12 +216,14 @@ class LocalApkServer(
             append("\r\n")
         }
         output.write(header.toByteArray(StandardCharsets.US_ASCII))
-        val buffer = ByteArray(64 * 1024)
-        file.inputStream().use { input ->
-            while (true) {
-                val read = input.read(buffer)
-                if (read <= 0) break
-                output.write(buffer, 0, read)
+        if (!headOnly) {
+            val buffer = ByteArray(64 * 1024)
+            file.inputStream().use { input ->
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    output.write(buffer, 0, read)
+                }
             }
         }
         output.flush()
@@ -229,7 +249,7 @@ class LocalApkServer(
 
         val fileName = parseQueryParam(query, "name")
             ?.ifBlank { null }
-            ?: "transferred.apk"
+            ?: "transferred_file"
 
         val destFile = ApkStore.createDestinationFile(context, fileName)
         try {
@@ -370,48 +390,130 @@ class LocalApkServer(
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>QuickAPK — Local Wi-Fi Transfer</title>
+<title>Quick Share — QuickAPK</title>
 <style>
-  * { box-sizing: border-box; }
-  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f7f8fa; color: #0f172a; padding: 18px; }
-  .wrap { max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
-  .card { background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 20px; }
-  h1 { margin: 0 0 6px; font-size: 20px; }
-  h2 { margin: 0 0 6px; font-size: 16px; }
-  p { margin: 0 0 14px; color: #475569; font-size: 14px; line-height: 1.45; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; width: 100%; min-height: 48px; border: 0; border-radius: 12px; background: #15803d; color: #fff; font-size: 15px; font-weight: 600; cursor: pointer; text-decoration: none; padding: 10px 16px; }
-  .btn-secondary { background: #fff; color: #0f172a; border: 1px solid #cbd5e1; margin-top: 8px; }
-  .btn:disabled { opacity: 0.55; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    background: #080a0f;
+    color: #f5f7fb;
+    padding: 20px 16px 36px;
+  }
+  .wrap { max-width: 560px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+  .header { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 2px; }
+  .brand { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; margin: 0; }
+  .subhead { font-size: 13px; color: #9ba5b8; margin-top: 2px; }
+  .card {
+    background: #151923;
+    border: 1px solid #232938;
+    border-radius: 28px;
+    padding: 22px;
+  }
+  .card-head { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+  .icon-circle {
+    width: 48px; height: 48px; border-radius: 24px;
+    background: #162947; color: #6ea8ff;
+    display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  h2 { margin: 0; font-size: 18px; font-weight: 700; }
+  p { margin: 4px 0 0; color: #9ba5b8; font-size: 13px; line-height: 1.45; }
+  .tabs {
+    display: flex; gap: 6px; padding: 5px;
+    background: #0d1017; border: 1px solid #232938; border-radius: 22px;
+    margin-top: 16px;
+  }
+  .tab {
+    flex: 1; min-height: 44px; border: 0; border-radius: 18px;
+    background: transparent; color: #9ba5b8;
+    font-size: 14px; font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: #2b7fff; color: #ffffff; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 100%; min-height: 52px; border: 0; border-radius: 20px;
+    background: #2b7fff; color: #ffffff;
+    font-size: 15px; font-weight: 600; cursor: pointer;
+    text-decoration: none; padding: 12px 18px;
+    transition: transform 0.12s ease, background 0.15s ease;
+  }
+  .btn:active { transform: scale(0.985); }
+  .btn-tonal { background: #222838; color: #f5f7fb; margin-top: 10px; }
+  .btn:disabled { opacity: 0.5; }
   input[type=file] { display: none; }
-  .bar-bg { margin-top: 14px; height: 10px; border-radius: 999px; background: #e2e8f0; overflow: hidden; display: none; }
-  .bar { height: 100%; width: 0%; background: #15803d; transition: width 0.1s linear; }
-  .log { margin-top: 12px; font-size: 13px; color: #334155; white-space: pre-wrap; }
-  .list { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
-  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px; border: 1px solid #e2e8f0; border-radius: 12px; background: #f8fafc; }
+  .bar-bg { margin-top: 16px; height: 8px; border-radius: 999px; background: #222838; overflow: hidden; display: none; }
+  .bar { height: 100%; width: 0%; background: #2b7fff; transition: width 0.1s linear; }
+  .log { margin-top: 12px; font-size: 13px; color: #9ba5b8; white-space: pre-wrap; }
+  .list { display: flex; flex-direction: column; margin-top: 14px; border-top: 1px solid #222836; }
+  .row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 14px 2px; border-bottom: 1px solid #222836;
+  }
+  .row:last-child { border-bottom: 0; padding-bottom: 2px; }
+  .apk-badge {
+    width: 44px; height: 44px; border-radius: 14px;
+    background: #162947; color: #6ea8ff;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700; flex-shrink: 0;
+  }
+  .other-badge {
+    background: #232038; color: #c4b5fd;
+  }
   .meta { min-width: 0; flex: 1; }
-  .name { font-size: 14px; font-weight: 600; word-break: break-word; }
-  .sub { font-size: 12px; color: #64748b; margin-top: 2px; }
-  .dl { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; min-height: 40px; padding: 8px 14px; border-radius: 10px; background: #15803d; color: #fff; font-size: 13px; font-weight: 600; text-decoration: none; }
-  .empty { font-size: 13px; color: #64748b; padding: 8px 0; }
+  .name { font-size: 15px; font-weight: 600; color: #f5f7fb; word-break: break-word; }
+  .sub { font-size: 12px; color: #9ba5b8; margin-top: 3px; }
+  .dl {
+    flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center;
+    min-height: 44px; padding: 10px 18px; border-radius: 18px;
+    background: #2b7fff; color: #ffffff;
+    font-size: 14px; font-weight: 600; text-decoration: none;
+  }
+  .empty { font-size: 13px; color: #7e89a0; padding: 16px 2px 2px; }
 </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="card">
-      <h1>Send .apk to This Device</h1>
-      <p>Pick one or more <strong>.apk</strong> files to send directly over local Wi-Fi (no internet needed).</p>
-      <input id="picker" type="file" accept=".apk,application/vnd.android.package-archive" multiple />
-      <button id="sendBtn" class="btn" type="button">Select .apk to Send</button>
-      <div id="barBg" class="bar-bg"><div id="bar" class="bar"></div></div>
-      <div id="log" class="log">Ready.</div>
+    <div class="header">
+      <div>
+        <h1 class="brand">Quick Share</h1>
+        <div class="subhead">QuickAPK · Local Wi-Fi Transfer</div>
+      </div>
     </div>
 
     <div class="card">
-      <h2>Download from This URL</h2>
-      <p>Download any stored <strong>.apk</strong>, or grab the <strong>QuickAPK</strong> app itself directly onto this phone or radio.</p>
+      <div class="card-head">
+        <div class="icon-circle" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        </div>
+        <div>
+          <h2>Download from This Device</h2>
+          <p>Switch between Android apps (.apk) and other shared files.</p>
+        </div>
+      </div>
       <a id="ownApkBtn" class="btn" href="/quickapk.apk" download="QuickAPK.apk">Download QuickAPK.apk</a>
-      <a class="btn btn-secondary" href="/fallback.html" download="quickapk-fallback.html">Save This Page Offline (.html)</a>
+      <a class="btn btn-tonal" href="/fallback.html" download="quickapk-fallback.html">Save Offline Page (.html)</a>
+
+      <div class="tabs">
+        <button id="tabApk" class="tab active" type="button">APKs (0)</button>
+        <button id="tabOther" class="tab" type="button">Other files (0)</button>
+      </div>
       <div id="fileList" class="list"><div class="empty">Checking files...</div></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="icon-circle" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        </div>
+        <div>
+          <h2>Send Files to This Device</h2>
+          <p>Pick .apk apps, music, ZIPs, photos, or any other files over local Wi-Fi.</p>
+        </div>
+      </div>
+      <input id="picker" type="file" multiple />
+      <button id="sendBtn" class="btn" type="button">Select Files to Send</button>
+      <div id="barBg" class="bar-bg"><div id="bar" class="bar"></div></div>
+      <div id="log" class="log">Ready.</div>
     </div>
   </div>
 <script>
@@ -422,52 +524,84 @@ class LocalApkServer(
   const log = document.getElementById('log');
   const fileList = document.getElementById('fileList');
   const ownApkBtn = document.getElementById('ownApkBtn');
+  const tabApk = document.getElementById('tabApk');
+  const tabOther = document.getElementById('tabOther');
 
-  function formatMb(bytes) {
+  let activeTab = 'apk';
+  let allFiles = [];
+
+  function formatSize(bytes) {
+    if (bytes < 1024) return bytes + ' B';
+    if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
   }
+
+  function renderFiles() {
+    const apks = allFiles.filter((f) => f.isApk);
+    const others = allFiles.filter((f) => !f.isApk);
+    tabApk.textContent = 'APKs (' + apks.length + ')';
+    tabOther.textContent = 'Other files (' + others.length + ')';
+    tabApk.className = activeTab === 'apk' ? 'tab active' : 'tab';
+    tabOther.className = activeTab === 'other' ? 'tab active' : 'tab';
+
+    const shown = activeTab === 'apk' ? apks : others;
+    fileList.innerHTML = '';
+    if (!shown.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = activeTab === 'apk'
+        ? 'No .apk files stored on this device yet.'
+        : 'No other files stored on this device yet.';
+      fileList.appendChild(empty);
+      return;
+    }
+
+    shown.forEach((f) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+
+      const badge = document.createElement('div');
+      badge.className = f.isApk ? 'apk-badge' : 'apk-badge other-badge';
+      badge.textContent = f.badge || (f.isApk ? 'APK' : 'FILE');
+
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+
+      const name = document.createElement('div');
+      name.className = 'name';
+      name.textContent = f.name;
+
+      const sub = document.createElement('div');
+      sub.className = 'sub';
+      const detail = f.isApk ? (f.packageName || 'Android package') : (f.mimeType || 'File');
+      sub.textContent = detail + ' · ' + formatSize(f.size);
+
+      meta.appendChild(name);
+      meta.appendChild(sub);
+
+      const dl = document.createElement('a');
+      dl.className = 'dl';
+      dl.href = f.url;
+      dl.setAttribute('download', f.name);
+      dl.textContent = 'Download';
+
+      row.appendChild(badge);
+      row.appendChild(meta);
+      row.appendChild(dl);
+      fileList.appendChild(row);
+    });
+  }
+
+  tabApk.onclick = () => { activeTab = 'apk'; renderFiles(); };
+  tabOther.onclick = () => { activeTab = 'other'; renderFiles(); };
 
   async function loadFiles() {
     try {
       const res = await fetch('/api/files', { cache: 'no-store' });
       const data = await res.json();
       if (!data.hasOwnApk) ownApkBtn.style.display = 'none';
-      fileList.innerHTML = '';
-      if (!data.files || !data.files.length) {
-        const empty = document.createElement('div');
-        empty.className = 'empty';
-        empty.textContent = 'No .apk files stored on this device yet.';
-        fileList.appendChild(empty);
-        return;
-      }
-      data.files.forEach((f) => {
-        const row = document.createElement('div');
-        row.className = 'row';
-
-        const meta = document.createElement('div');
-        meta.className = 'meta';
-
-        const name = document.createElement('div');
-        name.className = 'name';
-        name.textContent = f.name;
-
-        const sub = document.createElement('div');
-        sub.className = 'sub';
-        sub.textContent = (f.packageName ? f.packageName + ' · ' : '') + formatMb(f.size);
-
-        meta.appendChild(name);
-        meta.appendChild(sub);
-
-        const dl = document.createElement('a');
-        dl.className = 'dl';
-        dl.href = f.url;
-        dl.setAttribute('download', f.name);
-        dl.textContent = 'Download';
-
-        row.appendChild(meta);
-        row.appendChild(dl);
-        fileList.appendChild(row);
-      });
+      allFiles = data.files || [];
+      renderFiles();
     } catch {
       fileList.innerHTML = '<div class="empty">Could not load file list.</div>';
     }
@@ -487,7 +621,7 @@ class LocalApkServer(
       bar.style.width = '0%';
       try {
         await uploadOne(file);
-        log.textContent = 'Sent ' + file.name + '! Check the receiving screen to install.';
+        log.textContent = 'Sent ' + file.name + '!';
         await loadFiles();
       } catch (err) {
         log.textContent = 'Failed: ' + (err && err.message ? err.message : err);

@@ -10,16 +10,22 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
 import java.security.MessageDigest
+import java.util.Locale
 
 data class SavedApk(
     val file: File,
     val displayName: String,
+    val isApk: Boolean,
+    val mimeType: String,
+    val extensionBadge: String,
     val sizeBytes: Long,
     val receivedAt: Long,
     val packageName: String?,
@@ -34,8 +40,8 @@ object ApkStore {
         File(context.filesDir, "received_apks").apply { mkdirs() }
 
     fun createDestinationFile(context: Context, rawName: String): File {
-        val displayName = if (rawName.endsWith(".apk", ignoreCase = true)) rawName else "$rawName.apk"
-        val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val cleaned = rawName.trim().ifBlank { "received_file" }
+        val safeName = cleaned.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         return File(storageDir(context), "${System.currentTimeMillis()}_$safeName")
     }
 
@@ -49,7 +55,7 @@ object ApkStore {
             destFile.outputStream().use { output ->
                 input.copyTo(output, bufferSize = 64 * 1024)
             }
-        } ?: error("Could not read incoming APK stream")
+        } ?: error("Could not read incoming file stream")
 
         return inspectFile(context, destFile)
     }
@@ -99,9 +105,13 @@ object ApkStore {
                 ?.substringAfterLast('/')
                 ?.takeIf { it.isNotBlank() }
                 ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
-            val fileName = headerName ?: pathName ?: "downloaded.apk"
+            val fileName = headerName ?: pathName ?: "downloaded_file"
 
-            val totalBytes = conn.contentLengthLong
+            val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                conn.contentLengthLong
+            } else {
+                conn.contentLength.toLong()
+            }
             val destFile = createDestinationFile(context, fileName)
             try {
                 conn.inputStream.use { input ->
@@ -143,7 +153,7 @@ object ApkStore {
 
     fun listSaved(context: Context): List<SavedApk> {
         val files = storageDir(context)
-            .listFiles { f -> f.isFile && f.name.endsWith(".apk", ignoreCase = true) }
+            .listFiles { f -> f.isFile }
             .orEmpty()
             .sortedByDescending { it.lastModified() }
         return files.map { inspectFile(context, it) }
@@ -151,23 +161,37 @@ object ApkStore {
 
     fun delete(apk: SavedApk): Boolean = apk.file.delete()
 
-    fun saveCopyToDownloads(context: Context, apk: SavedApk): Uri? {
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, apk.displayName)
-            put(MediaStore.Downloads.MIME_TYPE, "application/vnd.android.package-archive")
-            put(
-                MediaStore.Downloads.RELATIVE_PATH,
-                "${Environment.DIRECTORY_DOWNLOADS}/QuickAPK"
-            )
-        }
-        val resolver = context.contentResolver
-        val destUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
-        resolver.openOutputStream(destUri)?.use { out ->
-            apk.file.inputStream().use { input ->
-                input.copyTo(out, bufferSize = 64 * 1024)
+    fun saveCopyToDownloads(context: Context, item: SavedApk): Uri? {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, item.displayName)
+                put(MediaStore.Downloads.MIME_TYPE, item.mimeType)
+                put(
+                    MediaStore.Downloads.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_DOWNLOADS}/QuickAPK"
+                )
             }
+            val resolver = context.contentResolver
+            val destUri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return null
+            resolver.openOutputStream(destUri)?.use { out ->
+                item.file.inputStream().use { input ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            }
+            return destUri
+        } else {
+            val dir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS),
+                "QuickAPK"
+            ).apply { mkdirs() }
+            val outFile = File(dir, item.displayName)
+            item.file.inputStream().use { input ->
+                outFile.outputStream().use { out ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            }
+            return fileProviderUri(context, outFile)
         }
-        return destUri
     }
 
     fun buildInstallIntent(context: Context, apkFile: File): Intent {
@@ -179,42 +203,72 @@ object ApkStore {
         }
     }
 
-    fun buildShareIntent(context: Context, apk: SavedApk): Intent {
-        val contentUri = fileProviderUri(context, apk.file)
-        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/vnd.android.package-archive"
-            putExtra(Intent.EXTRA_STREAM, contentUri)
-            putExtra(Intent.EXTRA_TITLE, apk.displayName)
-            clipData = ClipData.newRawUri(apk.displayName, contentUri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    fun buildOpenIntent(context: Context, item: SavedApk): Intent {
+        if (item.isApk) {
+            return buildInstallIntent(context, item.file)
         }
-        return Intent.createChooser(sendIntent, "Quick Share ${apk.displayName}")
+        val contentUri = fileProviderUri(context, item.file)
+        val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(contentUri, item.mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return Intent.createChooser(viewIntent, "Open ${item.displayName}")
     }
 
-    private fun fileProviderUri(context: Context, apkFile: File): Uri =
-        FileProvider.getUriForFile(context, "${context.packageName}.apkprovider", apkFile)
+    fun buildShareIntent(context: Context, item: SavedApk): Intent {
+        val contentUri = fileProviderUri(context, item.file)
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = item.mimeType
+            putExtra(Intent.EXTRA_STREAM, contentUri)
+            putExtra(Intent.EXTRA_TITLE, item.displayName)
+            clipData = ClipData.newRawUri(item.displayName, contentUri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        return Intent.createChooser(sendIntent, "Quick Share ${item.displayName}")
+    }
+
+    private fun fileProviderUri(context: Context, file: File): Uri =
+        FileProvider.getUriForFile(context, "${context.packageName}.apkprovider", file)
 
     private fun inspectFile(context: Context, file: File): SavedApk {
-        val pm = context.packageManager
-        val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            pm.getPackageArchiveInfo(
-                file.absolutePath,
-                PackageManager.PackageInfoFlags.of(0L)
-            )
+        val cleanName = file.name.replaceFirst(Regex("^\\d+_"), "")
+        val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
+        val isApk = ext == "apk"
+        val mimeType = when {
+            isApk -> "application/vnd.android.package-archive"
+            ext.isNotBlank() -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                ?: "application/octet-stream"
+            else -> "application/octet-stream"
+        }
+        val badge = if (ext.isNotBlank()) ext.take(4).uppercase(Locale.US) else "FILE"
+
+        val pkgInfo = if (isApk) {
+            val pm = context.packageManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getPackageArchiveInfo(
+                    file.absolutePath,
+                    PackageManager.PackageInfoFlags.of(0L)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getPackageArchiveInfo(file.absolutePath, 0)
+            }
         } else {
-            @Suppress("DEPRECATION")
-            pm.getPackageArchiveInfo(file.absolutePath, 0)
+            null
         }
 
-        val cleanName = file.name.replaceFirst(Regex("^\\d+_"), "")
         return SavedApk(
             file = file,
             displayName = cleanName,
+            isApk = isApk,
+            mimeType = mimeType,
+            extensionBadge = badge,
             sizeBytes = file.length(),
             receivedAt = file.lastModified(),
             packageName = pkgInfo?.packageName,
             versionName = pkgInfo?.versionName,
-            versionCode = pkgInfo?.longVersionCode,
+            versionCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) },
             sha256 = computeSha256(file),
         )
     }
@@ -227,7 +281,7 @@ object ApkStore {
                     if (!name.isNullOrBlank()) return name
                 }
             }
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "received.apk"
+        return uri.lastPathSegment?.substringAfterLast('/') ?: "received_file"
     }
 
     private fun computeSha256(file: File): String {

@@ -37,20 +37,18 @@
                 <data android:mimeType="application/vnd.android.package-archive" />
             </intent-filter>
 
-            <!-- Receive a single .apk via Quick Share / Sharesheet -->
+            <!-- Receive any single file (.apk, music, zip, image, pdf, etc.) via Quick Share / Sharesheet -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/vnd.android.package-archive" />
-                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="*/*" />
             </intent-filter>
 
-            <!-- Receive multiple .apk files together -->
+            <!-- Receive multiple files together -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <data android:mimeType="application/vnd.android.package-archive" />
-                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="*/*" />
             </intent-filter>
         </activity>
 

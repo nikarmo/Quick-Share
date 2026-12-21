@@ -49,7 +49,7 @@ class QuickShareEmulator(
         if (running.getAndSet(true)) return
 
         runCatching {
-            val wifi = context.applicationContext.getSystemService(WifiManager::class.java)
+            val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             multicastLock = wifi?.createMulticastLock("quickapk-quickshare-mdns")?.apply {
                 setReferenceCounted(false)
                 acquire()
@@ -100,7 +100,7 @@ class QuickShareEmulator(
     }
 
     private fun registerMdnsService(port: Int) {
-        val mgr = context.applicationContext.getSystemService(NsdManager::class.java)
+        val mgr = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
         if (mgr == null) {
             onStatus("Quick Share emulator: NsdManager unavailable on this firmware.")
             return

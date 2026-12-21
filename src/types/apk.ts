@@ -42,6 +42,9 @@ export interface ReceivedApkRecord {
   receivedAt: number;
   lastModified: number;
   source: ApkIntakeSource;
+  fileKind?: 'apk' | 'other';
+  mimeType?: string;
+  extensionBadge?: string;
   manifest: ApkManifestSummary;
   abis: string[];
   dexCount: number;

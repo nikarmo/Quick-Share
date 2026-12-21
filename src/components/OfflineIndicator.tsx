@@ -10,9 +10,9 @@ export const OfflineIndicator: React.FC = () => {
   return (
     <div
       role="status"
-      className="fixed bottom-16 left-4 z-50 flex items-center gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm md:bottom-4"
+      className="fixed bottom-16 left-4 z-50 flex items-center gap-2 rounded-[18px] border border-[#232938] bg-[#151923] px-4 py-2.5 text-xs font-medium text-[#F5F7FB] shadow-lg md:bottom-4"
     >
-      <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+      <WifiOff className="h-3.5 w-3.5 shrink-0 text-[#6EA8FF]" aria-hidden="true" />
       <span>Offline mode — local APK vault and inspector remain active.</span>
     </div>
   );

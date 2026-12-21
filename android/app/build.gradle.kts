@@ -3,21 +3,39 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+
 android {
     namespace = "dev.quickapk.receiver"
     compileSdk = 35
 
     defaultConfig {
         applicationId = "dev.quickapk.receiver"
-        minSdk = 31
+        minSdk = 21
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 10 + ciRunNumber
+        versionName = "1.0.$ciRunNumber"
+    }
+
+    signingConfigs {
+        create("persistentDebug") {
+            storeFile = file("quickapk-debug.p12")
+            storeType = "PKCS12"
+            storePassword = System.getenv("QUICKAPK_STORE_PASSWORD") ?: "android"
+            keyAlias = System.getenv("QUICKAPK_KEY_ALIAS") ?: "quickapk"
+            keyPassword = System.getenv("QUICKAPK_KEY_PASSWORD") ?: "android"
+            enableV1Signing = true
+            enableV2Signing = true
+        }
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("persistentDebug")
+        }
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.getByName("persistentDebug")
         }
     }
 

@@ -55,10 +55,47 @@ export function formatAndroidVersion(apiLevel: number | null): string {
   return map[apiLevel] ? `API ${apiLevel} (${map[apiLevel]})` : `API ${apiLevel}`;
 }
 
+export function getFileKind(record: Pick<ReceivedApkRecord, 'fileName' | 'fileKind'>): 'apk' | 'other' {
+  if (record.fileKind) return record.fileKind;
+  return record.fileName.toLowerCase().endsWith('.apk') ? 'apk' : 'other';
+}
+
+function inferExtensionAndMime(fileName: string, providedMime?: string): {
+  ext: string;
+  badge: string;
+  mimeType: string;
+} {
+  const parts = fileName.split('.');
+  const ext = parts.length > 1 ? parts[parts.length - 1].toLowerCase() : '';
+  const badge = ext ? ext.slice(0, 4).toUpperCase() : 'FILE';
+  if (providedMime && providedMime.trim()) {
+    return { ext, badge, mimeType: providedMime };
+  }
+  const mimeMap: Record<string, string> = {
+    apk: 'application/vnd.android.package-archive',
+    mp3: 'audio/mpeg',
+    flac: 'audio/flac',
+    wav: 'audio/wav',
+    m4a: 'audio/mp4',
+    mp4: 'video/mp4',
+    mkv: 'video/x-matroska',
+    jpg: 'image/jpeg',
+    jpeg: 'image/jpeg',
+    png: 'image/png',
+    webp: 'image/webp',
+    pdf: 'application/pdf',
+    zip: 'application/zip',
+    txt: 'text/plain',
+    json: 'application/json',
+  };
+  return { ext, badge, mimeType: mimeMap[ext] || 'application/octet-stream' };
+}
+
 export async function parseApkBuffer(
   buffer: ArrayBuffer,
   meta: {
     fileName: string;
+    mimeType?: string;
     lastModified?: number;
     receivedAt?: number;
     source: ApkIntakeSource;
@@ -67,6 +104,47 @@ export async function parseApkBuffer(
   const sha256 = await computeSha256Hex(buffer);
   const bytes = new Uint8Array(buffer);
   const id = `${sha256.slice(0, 16)}-${Date.now().toString(36)}`;
+  const { ext, badge, mimeType } = inferExtensionAndMime(meta.fileName, meta.mimeType);
+  const isApk = ext === 'apk';
+
+  if (!isApk) {
+    return {
+      id,
+      fileName: meta.fileName,
+      fileSize: buffer.byteLength,
+      sha256,
+      receivedAt: meta.receivedAt ?? Date.now(),
+      lastModified: meta.lastModified ?? Date.now(),
+      source: meta.source,
+      fileKind: 'other',
+      mimeType,
+      extensionBadge: badge,
+      manifest: {
+        packageName: null,
+        appLabel: null,
+        versionName: null,
+        versionCode: null,
+        minSdkVersion: null,
+        targetSdkVersion: null,
+        debuggable: false,
+        permissions: [],
+        activities: [],
+        services: [],
+        receivers: [],
+        rawParsed: false,
+      },
+      abis: [],
+      dexCount: 0,
+      totalEntries: 0,
+      hasV1Signature: false,
+      hasV2OrV3SigningBlock: false,
+      signerFiles: [],
+      topEntries: [],
+      android13Status: 'unknown',
+      android13Notes: [],
+    };
+  }
+
   const hasV2OrV3SigningBlock = containsBytes(bytes, APK_SIG_BLOCK_MAGIC);
 
   try {
@@ -199,6 +277,9 @@ export async function parseApkBuffer(
       receivedAt: meta.receivedAt ?? Date.now(),
       lastModified: meta.lastModified ?? Date.now(),
       source: meta.source,
+      fileKind: 'apk',
+      mimeType: 'application/vnd.android.package-archive',
+      extensionBadge: 'APK',
       manifest,
       abis,
       dexCount,
@@ -219,6 +300,9 @@ export async function parseApkBuffer(
       receivedAt: meta.receivedAt ?? Date.now(),
       lastModified: meta.lastModified ?? Date.now(),
       source: meta.source,
+      fileKind: 'apk',
+      mimeType: 'application/vnd.android.package-archive',
+      extensionBadge: 'APK',
       manifest: {
         packageName: null,
         appLabel: null,

@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Download, FolderOpen, PackageCheck, Search, Share2, Upload } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  Download,
+  FolderOpen,
+  PackageCheck,
+  Search,
+  Share2,
+  Upload,
+} from 'lucide-react';
 import type { ApkIntakeSource, ReceivedApkRecord } from './types/apk';
-import { createTestSampleApk, formatBytes, parseApkBuffer } from './lib/apkParser';
+import { createTestSampleApk, formatBytes, getFileKind, parseApkBuffer } from './lib/apkParser';
 import {
   clearVault,
   deleteApkFromVault,
@@ -39,6 +47,9 @@ interface FileSystemHandleLike {
   getFile?: () => Promise<File>;
 }
 
+type QuickShareMode = 'receive' | 'send';
+type FileCategoryTab = 'apk' | 'other';
+
 function formatRelativeTime(timestamp: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - timestamp) / 1000));
   if (diffSec < 60) return 'Just now';
@@ -50,6 +61,8 @@ function formatRelativeTime(timestamp: number): string {
 }
 
 export default function App() {
+  const [mode, setMode] = useState<QuickShareMode>('receive');
+  const [fileTab, setFileTab] = useState<FileCategoryTab>('apk');
   const [records, setRecords] = useState<ReceivedApkRecord[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [loadingVault, setLoadingVault] = useState(true);
@@ -76,6 +89,7 @@ export default function App() {
         const buffer = await file.arrayBuffer();
         const parsed = await parseApkBuffer(buffer, {
           fileName: file.name,
+          mimeType: file.type,
           lastModified: file.lastModified,
           source,
         });
@@ -86,11 +100,13 @@ export default function App() {
       const refreshed = await listVaultRecords();
       setRecords(refreshed);
       if (parsedRecords.length > 0) {
-        setSelectedId(parsedRecords[0].id);
+        const first = parsedRecords[0];
+        setFileTab(getFileKind(first));
+        setSelectedId(first.id);
         setIntakeNotice(
           parsedRecords.length === 1
-            ? `Received ${parsedRecords[0].fileName}.`
-            : `Received ${parsedRecords.length} APK files.`
+            ? `Received ${first.fileName}.`
+            : `Received ${parsedRecords.length} files.`
         );
       }
     } catch {
@@ -100,7 +116,6 @@ export default function App() {
     }
   }, []);
 
-  // Load stored APKs + drain any incoming Quick Share Web Share Target files
   useEffect(() => {
     let cancelled = false;
 
@@ -108,6 +123,7 @@ export default function App() {
       try {
         const pendingShared = await drainPendingShareFiles();
         if (pendingShared.length > 0) {
+          let firstKind: FileCategoryTab = 'apk';
           for (const item of pendingShared) {
             const parsed = await parseApkBuffer(item.data, {
               fileName: item.name,
@@ -115,13 +131,15 @@ export default function App() {
               receivedAt: item.receivedAt,
               source: 'quick-share',
             });
+            firstKind = getFileKind(parsed);
             await saveApkToVault(parsed, item.data);
           }
           if (!cancelled) {
+            setFileTab(firstKind);
             setIntakeNotice(
               pendingShared.length === 1
                 ? `Received ${pendingShared[0].name} via Quick Share.`
-                : `Received ${pendingShared.length} APK files via Quick Share.`
+                : `Received ${pendingShared.length} files via Quick Share.`
             );
           }
           const url = new URL(window.location.href);
@@ -151,7 +169,6 @@ export default function App() {
     };
   }, []);
 
-  // File Handling API (launchQueue) when opening an .apk directly with the installed PWA
   useEffect(() => {
     const win = window as WindowWithLaunchQueue;
     if (!win.launchQueue) return;
@@ -183,11 +200,9 @@ export default function App() {
   };
 
   const handleFolderInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const picked = Array.from(e.target.files || []).filter((f) =>
-      f.name.toLowerCase().endsWith('.apk')
-    );
+    const picked = Array.from(e.target.files || []);
     if (picked.length === 0) {
-      setIntakeNotice('No .apk files found in that folder.');
+      setIntakeNotice('No files found in that folder.');
     } else {
       void ingestFiles(picked, 'folder-scan');
     }
@@ -199,16 +214,16 @@ export default function App() {
     if (win.showDirectoryPicker) {
       try {
         const dirHandle = await win.showDirectoryPicker();
-        const apkFiles: File[] = [];
+        const folderFiles: File[] = [];
         for await (const entry of dirHandle.values()) {
-          if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.apk') && entry.getFile) {
-            apkFiles.push(await entry.getFile());
+          if (entry.kind === 'file' && entry.getFile) {
+            folderFiles.push(await entry.getFile());
           }
         }
-        if (apkFiles.length === 0) {
-          setIntakeNotice('No .apk files found in that folder. Try Downloads/Quick Share.');
+        if (folderFiles.length === 0) {
+          setIntakeNotice('No files found in that folder. Try Downloads/Quick Share.');
         } else {
-          await ingestFiles(apkFiles, 'folder-scan');
+          await ingestFiles(folderFiles, 'folder-scan');
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
@@ -254,17 +269,18 @@ export default function App() {
       }
       const buffer = await response.arrayBuffer();
       const rawName = decodeURIComponent(
-        new URL(response.url || normalized).pathname.split('/').pop() || 'downloaded.apk'
+        new URL(response.url || normalized).pathname.split('/').pop() || 'downloaded_file'
       );
-      const fileName = rawName.toLowerCase().endsWith('.apk') ? rawName : `${rawName}.apk`;
       const parsed = await parseApkBuffer(buffer, {
-        fileName,
+        fileName: rawName,
+        mimeType: response.headers.get('content-type') || undefined,
         lastModified: Date.now(),
         source: 'manual-pick',
       });
       await saveApkToVault(parsed, buffer);
       const refreshed = await listVaultRecords();
       setRecords(refreshed);
+      setFileTab(getFileKind(parsed));
       setSelectedId(parsed.id);
       setDownloadUrl('');
       setIntakeNotice(`Downloaded ${parsed.fileName} from URL.`);
@@ -282,36 +298,42 @@ export default function App() {
     }
   };
 
-  const handleDownloadApk = async (record: ReceivedApkRecord) => {
+  const handleDownloadRecord = async (record: ReceivedApkRecord) => {
     setShareFeedback(null);
     const buffer = await getApkBlobFromVault(record.id);
     if (!buffer) {
-      setShareFeedback('Stored APK file is unavailable. Re-add the file.');
+      setShareFeedback('Stored file is unavailable. Re-add the file.');
       return;
     }
-    const blob = new Blob([buffer], { type: 'application/vnd.android.package-archive' });
+    const isApk = getFileKind(record) === 'apk';
+    const blob = new Blob([buffer], {
+      type: record.mimeType || (isApk ? 'application/vnd.android.package-archive' : 'application/octet-stream'),
+    });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = record.fileName.toLowerCase().endsWith('.apk')
-      ? record.fileName
-      : `${record.fileName}.apk`;
+    a.download = record.fileName;
     document.body.appendChild(a);
     a.click();
     a.remove();
     URL.revokeObjectURL(url);
-    setShareFeedback('Saved to Downloads — tap the notification or file on Android to install.');
+    setShareFeedback(
+      isApk
+        ? 'Saved to Downloads — tap the file on Android to install.'
+        : 'Saved to Downloads.'
+    );
   };
 
-  const handleShareApk = async (record: ReceivedApkRecord) => {
+  const handleShareRecord = async (record: ReceivedApkRecord) => {
     setShareFeedback(null);
     const buffer = await getApkBlobFromVault(record.id);
     if (!buffer) {
-      setShareFeedback('Stored APK file is unavailable.');
+      setShareFeedback('Stored file is unavailable.');
       return;
     }
+    const isApk = getFileKind(record) === 'apk';
     const file = new File([buffer], record.fileName, {
-      type: 'application/vnd.android.package-archive',
+      type: record.mimeType || (isApk ? 'application/vnd.android.package-archive' : 'application/octet-stream'),
     });
 
     if (typeof navigator.share === 'function' && navigator.canShare?.({ files: [file] })) {
@@ -323,14 +345,14 @@ export default function App() {
         setShareFeedback('Opened Android Quick Share / Sharesheet.');
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') return;
-        setShareFeedback('Could not open Quick Share from this browser. Use Save / Install instead.');
+        setShareFeedback('Could not open Quick Share from this browser. Use Download instead.');
       }
     } else {
-      setShareFeedback('Direct file sharing is supported in Chrome on Android. Use Save / Install here.');
+      setShareFeedback('Direct file sharing is supported in Chrome on Android. Use Download here.');
     }
   };
 
-  const handleDeleteApk = async (record: ReceivedApkRecord) => {
+  const handleDeleteRecord = async (record: ReceivedApkRecord) => {
     await deleteApkFromVault(record.id);
     const refreshed = await listVaultRecords();
     setRecords(refreshed);
@@ -343,31 +365,42 @@ export default function App() {
     setRecords([]);
     setSelectedId(null);
     setConfirmClear(false);
-    setIntakeNotice('Cleared received APKs.');
+    setIntakeNotice('Cleared stored files.');
   };
+
+  const apkCount = useMemo(
+    () => records.filter((r) => getFileKind(r) === 'apk').length,
+    [records]
+  );
+  const otherCount = useMemo(
+    () => records.filter((r) => getFileKind(r) === 'other').length,
+    [records]
+  );
 
   const filteredRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return records;
-    return records.filter(
-      (r) =>
+    return records.filter((r) => {
+      if (getFileKind(r) !== fileTab) return false;
+      if (!q) return true;
+      return (
         r.fileName.toLowerCase().includes(q) ||
         (r.manifest.packageName || '').toLowerCase().includes(q) ||
-        (r.manifest.appLabel || '').toLowerCase().includes(q)
-    );
-  }, [records, searchQuery]);
+        (r.manifest.appLabel || '').toLowerCase().includes(q) ||
+        (r.mimeType || '').toLowerCase().includes(q)
+      );
+    });
+  }, [records, fileTab, searchQuery]);
 
   const selectedRecord = useMemo(
-    () => records.find((r) => r.id === selectedId) ?? filteredRecords[0] ?? null,
-    [records, selectedId, filteredRecords]
+    () => filteredRecords.find((r) => r.id === selectedId) ?? filteredRecords[0] ?? null,
+    [filteredRecords, selectedId]
   );
 
   return (
-    <div className="min-h-screen bg-[#F7F8FA] pb-12 text-slate-900">
+    <div className="min-h-screen bg-[#080A0F] pb-14 text-[#F5F7FB]">
       <input
         ref={fileInputRef}
         type="file"
-        accept=".apk,application/vnd.android.package-archive"
         multiple
         onChange={handleFileInputChange}
         className="hidden"
@@ -381,81 +414,70 @@ export default function App() {
         className="hidden"
       />
 
-      {/* Minimal Top Bar */}
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-4 py-3.5 sm:px-6">
-          <span className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0">
+      {/* Minimal One UI Top Bar */}
+      <header className="border-b border-[#1A1F2C] bg-[#080A0F]/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl items-center justify-between gap-8 px-4 py-4 sm:px-6">
+          <span className="text-lg font-bold tracking-tight text-[#F5F7FB] whitespace-nowrap shrink-0">
             QuickAPK
           </span>
 
           <div className="flex items-center shrink-0">
             <PWAInstallButton
               onFallbackAction={() => fileInputRef.current?.click()}
-              fallbackLabel="Receive APK"
+              fallbackLabel="Select Files"
             />
           </div>
         </div>
       </header>
 
-      {/* Focused Single-Screen Quick Share APK Workspace */}
+      {/* One UI 9+ Quick Share Main Workspace */}
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:py-8">
-        <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div>
-            <h1 className="text-2xl font-semibold tracking-tight text-slate-900">
-              Quick Share APK Receiver
-            </h1>
-            <p className="mt-1 text-sm text-slate-600">
-              Receive, save, install, and re-share .apk files over Quick Share on Android 13+ — works
-              completely offline.
+            <h1 className="text-3xl font-bold tracking-[-0.02em] text-[#F5F7FB]">Quick Share</h1>
+            <p className="mt-1 text-sm text-[#9BA5B8]">
+              Receive, verify, install .apk apps, and transfer other files offline between your
+              phone and car radio.
             </p>
           </div>
 
-          {records.length > 0 && (
-            <div className="flex items-center gap-3 text-xs text-slate-500 tabular-nums shrink-0">
-              <span>{records.length} stored locally</span>
-              <span aria-hidden="true">·</span>
-              {confirmClear ? (
-                <span className="inline-flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void handleClearVault();
-                    }}
-                    className="font-medium text-red-700 hover:underline"
-                  >
-                    Confirm clear
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setConfirmClear(false)}
-                    className="text-slate-600 hover:underline"
-                  >
-                    Cancel
-                  </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => setConfirmClear(true)}
-                  className="text-slate-600 hover:text-slate-900 hover:underline"
-                >
-                  Clear all
-                </button>
-              )}
-            </div>
-          )}
+          {/* One UI 9+ Segmented Receive / Send Mode Switcher */}
+          <div className="flex items-center gap-1 rounded-[24px] border border-[#232938] bg-[#151923] p-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setMode('receive')}
+              className={`min-h-[42px] rounded-[18px] px-5 py-2 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                mode === 'receive'
+                  ? 'bg-[#2B7FFF] text-white'
+                  : 'text-[#9BA5B8] hover:text-[#F5F7FB]'
+              }`}
+            >
+              Receive
+            </button>
+            <button
+              type="button"
+              onClick={() => setMode('send')}
+              className={`min-h-[42px] rounded-[18px] px-5 py-2 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                mode === 'send'
+                  ? 'bg-[#2B7FFF] text-white'
+                  : 'text-[#9BA5B8] hover:text-[#F5F7FB]'
+              }`}
+            >
+              Send
+            </button>
+          </div>
         </div>
 
         {intakeNotice && (
           <div
             role="status"
-            className="mt-5 flex items-center justify-between gap-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900"
+            className="mt-5 flex items-center justify-between gap-4 rounded-[20px] border border-[#264675] bg-[#122038] px-5 py-3.5 text-sm text-[#DCEBFF]"
           >
             <span>{intakeNotice}</span>
             <button
               type="button"
               onClick={() => setIntakeNotice(null)}
-              className="text-xs font-medium text-emerald-800 hover:underline whitespace-nowrap shrink-0"
+              className="text-xs font-semibold text-[#6EA8FF] hover:underline whitespace-nowrap shrink-0"
             >
               Dismiss
             </button>
@@ -463,7 +485,7 @@ export default function App() {
         )}
 
         <div className="mt-6 grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-          {/* Left Column: Receive Dropzone + Received APKs List */}
+          {/* Left Column: One UI Quick Share Hero + APKs / Other Files Tabs */}
           <div className="space-y-5 lg:col-span-5">
             <div
               onDragOver={(e) => {
@@ -472,37 +494,54 @@ export default function App() {
               }}
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
-              className={`rounded-2xl border bg-white p-5 transition-colors ${
+              className={`rounded-[28px] border p-6 transition-colors ${
                 isDragging
-                  ? 'border-emerald-700 bg-emerald-50/40'
-                  : 'border-dashed border-slate-300'
+                  ? 'border-[#2B7FFF] bg-[#14233B]'
+                  : 'border-[#232938] bg-[#151923]'
               }`}
             >
-              <div className="flex items-start gap-3.5">
-                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
-                  <Share2 className="h-5 w-5" aria-hidden="true" />
+              <div className="flex flex-col items-center text-center">
+                <div className="relative flex h-24 w-24 items-center justify-center">
+                  <span
+                    aria-hidden="true"
+                    className="oneui-radar-ring pointer-events-none absolute inset-0 rounded-full border-2 border-[#2B7FFF]"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="oneui-radar-ring-delayed pointer-events-none absolute inset-0 rounded-full border-2 border-[#2B7FFF]"
+                  />
+                  <div className="relative flex h-14 w-14 items-center justify-center rounded-full bg-[#2B7FFF] text-white shadow-lg shadow-[#2B7FFF]/30">
+                    {mode === 'receive' ? (
+                      <ArrowLeftRight className="h-6 w-6" aria-hidden="true" />
+                    ) : (
+                      <Share2 className="h-6 w-6" aria-hidden="true" />
+                    )}
+                  </div>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <h2 className="text-sm font-semibold text-slate-900">
-                    {ingesting ? 'Reading .apk file...' : 'Receive .apk Files'}
-                  </h2>
-                  <p className="mt-1 text-xs leading-relaxed text-slate-600">
-                    Share directly to QuickAPK from Android, pick files from{' '}
-                    <span className="font-mono text-slate-800">Downloads/Quick Share</span>, or drop
-                    .apk packages here.
-                  </p>
-                </div>
+
+                <h2 className="mt-3 text-lg font-semibold text-[#F5F7FB]">
+                  {ingesting
+                    ? 'Reading file...'
+                    : mode === 'receive'
+                      ? 'Car Radio · Ready to receive'
+                      : 'Select files to send'}
+                </h2>
+                <p className="mt-1 max-w-sm text-xs leading-relaxed text-[#9BA5B8]">
+                  {mode === 'receive'
+                    ? 'Drop .apk apps or any other files here, scan Downloads/Quick Share, or download from a local Wi-Fi URL.'
+                    : 'Pick .apk packages, music, archives, images, or documents to host and transfer offline.'}
+                </p>
               </div>
 
-              <div className="mt-4 flex flex-wrap items-center gap-2">
+              <div className="mt-5 flex flex-wrap items-center gap-2.5">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={ingesting}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-medium text-white transition-colors hover:bg-emerald-800 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-[20px] bg-[#2B7FFF] px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-[#1E6DF0] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                  Select .apk
+                  <Upload className="h-4 w-4" aria-hidden="true" />
+                  Select Files
                 </button>
                 <button
                   type="button"
@@ -510,10 +549,10 @@ export default function App() {
                     void handleScanQuickShareFolder();
                   }}
                   disabled={ingesting}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-[20px] bg-[#222838] px-4 py-2.5 text-sm font-semibold text-[#F5F7FB] transition-colors hover:bg-[#2B3246] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
-                  <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                  Open Quick Share Folder
+                  <FolderOpen className="h-4 w-4" aria-hidden="true" />
+                  Quick Share Folder
                 </button>
               </div>
 
@@ -521,21 +560,21 @@ export default function App() {
                 onSubmit={(e) => {
                   void handleDownloadFromUrl(e);
                 }}
-                className="mt-4 flex items-center gap-2 border-t border-slate-100 pt-4"
+                className="mt-5 flex items-center gap-2 border-t border-[#222836] pt-5"
               >
                 <input
                   type="text"
                   inputMode="url"
                   value={downloadUrl}
                   onChange={(e) => setDownloadUrl(e.target.value)}
-                  placeholder="Fallback: paste http://... URL to download .apk"
-                  aria-label="Fallback URL to download APK"
-                  className="min-h-[42px] min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:bg-white focus:outline-none"
+                  placeholder="Fallback URL: 192.168.43.1:8080/quickapk.apk"
+                  aria-label="Fallback URL to download file"
+                  className="min-h-[44px] min-w-0 flex-1 rounded-[18px] border border-[#232938] bg-[#0D1017] px-3.5 py-2 text-xs text-[#F5F7FB] placeholder:text-[#6F7A90] focus:border-[#2B7FFF] focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={ingesting || !downloadUrl.trim()}
-                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-50 whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-[18px] bg-[#222838] px-4 py-2 text-xs font-semibold text-[#F5F7FB] transition-colors hover:bg-[#2B3246] disabled:opacity-50 whitespace-nowrap shrink-0"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Download
@@ -543,61 +582,127 @@ export default function App() {
               </form>
             </div>
 
-            {/* Received APK Queue */}
-            <section className="rounded-2xl border border-slate-200 bg-white">
-              {records.length > 0 && (
-                <div className="border-b border-slate-200 p-3.5">
-                  <div className="relative">
+            {/* Saved Files Panel with Dedicated APKs | Other Files Tabs */}
+            <section className="rounded-[28px] border border-[#232938] bg-[#151923]">
+              <div className="border-b border-[#222836] p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex flex-1 items-center gap-1 rounded-[20px] border border-[#232938] bg-[#0D1017] p-1">
+                    <button
+                      type="button"
+                      onClick={() => setFileTab('apk')}
+                      className={`min-h-[40px] flex-1 rounded-[16px] px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        fileTab === 'apk'
+                          ? 'bg-[#2B7FFF] text-white'
+                          : 'text-[#9BA5B8] hover:text-[#F5F7FB]'
+                      }`}
+                    >
+                      APKs ({apkCount})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFileTab('other')}
+                      className={`min-h-[40px] flex-1 rounded-[16px] px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                        fileTab === 'other'
+                          ? 'bg-[#2B7FFF] text-white'
+                          : 'text-[#9BA5B8] hover:text-[#F5F7FB]'
+                      }`}
+                    >
+                      Other files ({otherCount})
+                    </button>
+                  </div>
+
+                  {records.length > 0 && (
+                    <div className="flex items-center gap-2 text-xs shrink-0">
+                      {confirmClear ? (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void handleClearVault();
+                            }}
+                            className="font-semibold text-[#FF7A85] hover:underline"
+                          >
+                            Confirm
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setConfirmClear(false)}
+                            className="text-[#9BA5B8] hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmClear(true)}
+                          className="text-[#9BA5B8] hover:text-white whitespace-nowrap"
+                        >
+                          Clear all
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {records.length > 0 && (
+                  <div className="relative mt-3">
                     <Search
-                      className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+                      className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-[#6F7A90]"
                       aria-hidden="true"
                     />
                     <input
                       type="search"
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
-                      placeholder="Filter received APKs..."
-                      aria-label="Filter received APKs"
-                      className="min-h-[40px] w-full rounded-lg border border-slate-200 bg-slate-50 py-2 pl-9 pr-3 text-xs text-slate-900 placeholder:text-slate-400 focus:border-emerald-700 focus:bg-white focus:outline-none"
+                      placeholder={
+                        fileTab === 'apk' ? 'Filter saved APKs...' : 'Filter other files...'
+                      }
+                      aria-label="Filter saved files"
+                      className="min-h-[42px] w-full rounded-[16px] border border-[#232938] bg-[#0D1017] py-2 pl-10 pr-3.5 text-xs text-[#F5F7FB] placeholder:text-[#6F7A90] focus:border-[#2B7FFF] focus:outline-none"
                     />
                   </div>
-                </div>
-              )}
+                )}
+              </div>
 
               {loadingVault ? (
                 <div className="space-y-3 p-4">
-                  <div className="h-14 animate-pulse rounded-lg bg-slate-100" />
-                  <div className="h-14 animate-pulse rounded-lg bg-slate-100" />
+                  <div className="h-14 animate-pulse rounded-[16px] bg-[#1E2433]" />
+                  <div className="h-14 animate-pulse rounded-[16px] bg-[#1E2433]" />
                 </div>
               ) : filteredRecords.length === 0 ? (
-                <div className="px-5 py-10 text-center">
-                  <PackageCheck className="mx-auto h-7 w-7 text-slate-300" aria-hidden="true" />
-                  <p className="mt-3 text-sm font-medium text-slate-800">
-                    {records.length === 0 ? 'No APKs received yet' : 'No matching APKs'}
+                <div className="px-6 py-10 text-center">
+                  <PackageCheck className="mx-auto h-7 w-7 text-[#485266]" aria-hidden="true" />
+                  <p className="mt-3 text-sm font-semibold text-[#F5F7FB]">
+                    {fileTab === 'apk' ? 'No APKs yet' : 'No other files yet'}
                   </p>
-                  <p className="mt-1 text-xs text-slate-500">
-                    {records.length === 0
+                  <p className="mt-1 text-xs text-[#9BA5B8]">
+                    {fileTab === 'apk'
                       ? 'Send an .apk over Quick Share or select one above.'
-                      : 'Try a different filename or package name.'}
+                      : 'Music (.mp3), archives (.zip), photos, PDFs, and other non-APK files appear here.'}
                   </p>
-                  {records.length === 0 && (
+                  {fileTab === 'apk' && apkCount === 0 && (
                     <button
                       type="button"
                       onClick={() => {
                         void handleLoadSample();
                       }}
                       disabled={ingesting}
-                      className="mt-4 inline-flex min-h-[38px] items-center rounded-lg border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                      className="mt-4 inline-flex min-h-[40px] items-center rounded-[16px] bg-[#222838] px-4 py-2 text-xs font-semibold text-[#F5F7FB] hover:bg-[#2B3246]"
                     >
                       Test with Sample APK
                     </button>
                   )}
                 </div>
               ) : (
-                <ul className="divide-y divide-slate-100">
+                <ul className="divide-y divide-[#222836]">
                   {filteredRecords.map((item) => {
                     const isSelected = selectedRecord?.id === item.id;
-                    const label = item.manifest.appLabel || item.fileName.replace(/\.apk$/i, '');
+                    const isApk = getFileKind(item) === 'apk';
+                    const label = isApk
+                      ? item.manifest.appLabel || item.fileName.replace(/\.apk$/i, '')
+                      : item.fileName;
+                    const badge = item.extensionBadge || (isApk ? 'APK' : 'FILE');
                     return (
                       <li key={item.id}>
                         <button
@@ -606,40 +711,53 @@ export default function App() {
                             setSelectedId(item.id);
                             setShareFeedback(null);
                           }}
-                          className={`w-full px-4 py-3.5 text-left transition-colors ${
-                            isSelected ? 'bg-emerald-50/60' : 'hover:bg-slate-50'
+                          className={`flex w-full items-center gap-3.5 px-5 py-4 text-left transition-colors ${
+                            isSelected ? 'bg-[#1A263C]' : 'hover:bg-[#1A202E]'
                           }`}
                         >
-                          <div className="flex items-center justify-between gap-3">
-                            <span className="truncate text-sm font-semibold text-slate-900">
-                              {label}
-                            </span>
-                            <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap shrink-0">
-                              {formatRelativeTime(item.receivedAt)}
-                            </span>
+                          <div
+                            className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-[14px] text-[11px] font-bold ${
+                              isApk
+                                ? 'bg-[#162947] text-[#6EA8FF]'
+                                : 'bg-[#232038] text-[#C4B5FD]'
+                            }`}
+                          >
+                            {badge}
                           </div>
-                          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
-                            <span className="max-w-[180px] truncate font-mono text-slate-700">
-                              {item.manifest.packageName || item.fileName}
-                            </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="tabular-nums">{formatBytes(item.fileSize)}</span>
-                            {item.manifest.targetSdkVersion !== null && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span
-                                  className={
-                                    item.android13Status === 'compatible'
-                                      ? 'font-medium text-emerald-700'
-                                      : item.android13Status === 'blocked'
-                                        ? 'font-medium text-red-700'
-                                        : 'font-medium text-amber-700'
-                                  }
-                                >
-                                  API {item.manifest.targetSdkVersion}
-                                </span>
-                              </>
-                            )}
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-3">
+                              <span className="truncate text-sm font-semibold text-[#F5F7FB]">
+                                {label}
+                              </span>
+                              <span className="text-xs text-[#6F7A90] tabular-nums whitespace-nowrap shrink-0">
+                                {formatRelativeTime(item.receivedAt)}
+                              </span>
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#9BA5B8]">
+                              <span className="max-w-[175px] truncate font-mono text-[#CBD5E1]">
+                                {isApk
+                                  ? item.manifest.packageName || item.fileName
+                                  : item.mimeType || 'File'}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="tabular-nums">{formatBytes(item.fileSize)}</span>
+                              {isApk && item.manifest.targetSdkVersion !== null && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span
+                                    className={
+                                      item.android13Status === 'compatible'
+                                        ? 'font-medium text-[#6EA8FF]'
+                                        : item.android13Status === 'blocked'
+                                          ? 'font-medium text-[#FF7A85]'
+                                          : 'font-medium text-[#FBBF24]'
+                                    }
+                                  >
+                                    API {item.manifest.targetSdkVersion}
+                                  </span>
+                                </>
+                              )}
+                            </div>
                           </div>
                         </button>
                       </li>
@@ -650,18 +768,18 @@ export default function App() {
             </section>
           </div>
 
-          {/* Right Column: Selected APK Actions & Verification */}
+          {/* Right Column: Selected File / APK Inspector */}
           <div className="lg:col-span-7">
             <ApkInspector
               record={selectedRecord}
               onDownload={(rec) => {
-                void handleDownloadApk(rec);
+                void handleDownloadRecord(rec);
               }}
               onShare={(rec) => {
-                void handleShareApk(rec);
+                void handleShareRecord(rec);
               }}
               onDelete={(rec) => {
-                void handleDeleteApk(rec);
+                void handleDeleteRecord(rec);
               }}
               shareFeedback={shareFeedback}
             />
