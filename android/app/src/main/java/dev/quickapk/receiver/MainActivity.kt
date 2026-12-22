@@ -2,6 +2,8 @@ package dev.quickapk.receiver
 
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -17,6 +19,7 @@ import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
+import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
@@ -30,6 +33,7 @@ import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.IntentCompat
+import androidx.core.widget.TextViewCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.util.Locale
@@ -45,6 +49,7 @@ class MainActivity : Activity() {
 
     private var activeTab: ActiveTab = ActiveTab.RECEIVE
     private var cachedFiles: List<SavedApk> = emptyList()
+    private var currentLocalUrl: String? = null
     private var pendingInstallAfterPermission: SavedApk? = null
 
     private lateinit var tabReceiveBtn: Button
@@ -222,6 +227,7 @@ class MainActivity : Activity() {
     private fun updateConnectionBanner() {
         val ip = LocalApkServer.getLocalIpv4Address()
         if (ip == null) {
+            currentLocalUrl = null
             val msg = "Connect to phone hotspot (offline works)"
             receiveUrlView.text = msg
             sendUrlView.text = msg
@@ -230,6 +236,7 @@ class MainActivity : Activity() {
             return
         }
         val url = "http://$ip:${server.port}"
+        currentLocalUrl = url
         receiveUrlView.text = url
         sendUrlView.text = url
         val qrBmp = generateQrBitmap(url, dp(152))
@@ -237,6 +244,17 @@ class MainActivity : Activity() {
         receiveQrImageView.setImageBitmap(qrBmp)
         sendQrImageView.visibility = View.VISIBLE
         sendQrImageView.setImageBitmap(qrBmp)
+    }
+
+    private fun copyCurrentUrl() {
+        val url = currentLocalUrl
+        if (url.isNullOrBlank()) {
+            Toast.makeText(this, "Connect to Wi-Fi or hotspot first.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        clipboard?.setPrimaryClip(ClipData.newPlainText("QuickAPK URL", url))
+        Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
     }
 
     private fun generateQrBitmap(content: String, sizePx: Int): Bitmap {
@@ -664,24 +682,20 @@ class MainActivity : Activity() {
             setTextColor(COLOR_TEXT_PRIMARY)
         })
 
-        receiveUrlView = TextView(this).apply {
-            text = "Starting local server..."
-            textSize = 15f
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(COLOR_ACCENT_SOFT)
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        qrMetaCol.addView(receiveUrlView)
-
         qrMetaCol.addView(TextView(this).apply {
-            text = "Open this address on your phone or radio browser to send or download APKs and any other files."
-            textSize = 12f
+            text = "Scan the QR code or copy the link below on your phone or radio browser to send or download APKs and other files."
+            textSize = 13f
             setTextColor(COLOR_TEXT_SECONDARY)
+            setPadding(0, dp(6), 0, 0)
         })
 
         qrTopRow.addView(receiveQrImageView)
         qrTopRow.addView(qrMetaCol)
         fallbackCard.addView(qrTopRow)
+
+        val (receiveUrlBar, receiveUrlText) = buildCopyableUrlBar()
+        receiveUrlView = receiveUrlText
+        fallbackCard.addView(receiveUrlBar)
 
         downloadUrlInput = EditText(this).apply {
             hint = "Paste URL to download (.apk, .zip, .mp3…)"
@@ -749,15 +763,9 @@ class MainActivity : Activity() {
         }
         sendCard.addView(sendQrImageView)
 
-        sendUrlView = TextView(this).apply {
-            text = "Starting local server..."
-            textSize = 17f
-            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            setTextColor(COLOR_ACCENT_SOFT)
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, dp(18))
-        }
-        sendCard.addView(sendUrlView)
+        val (sendUrlBar, sendUrlText) = buildCopyableUrlBar()
+        sendUrlView = sendUrlText
+        sendCard.addView(sendUrlBar)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -781,6 +789,63 @@ class MainActivity : Activity() {
 
         wrap.addView(sendCard)
         return wrap
+    }
+
+    private fun buildCopyableUrlBar(): Pair<LinearLayout, TextView> {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = squircleBackground(COLOR_INPUT, 18, strokeColor = COLOR_BORDER)
+            setPadding(dp(14), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+            setOnClickListener { copyCurrentUrl() }
+        }
+
+        val urlText = TextView(this).apply {
+            text = "Starting local server..."
+            textSize = 14f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(COLOR_ACCENT_SOFT)
+            maxLines = 1
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            setTextIsSelectable(true)
+            layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply {
+                rightMargin = dp(10)
+            }
+            TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                this,
+                11,
+                15,
+                1,
+                TypedValue.COMPLEX_UNIT_SP
+            )
+        }
+
+        val copyBtn = Button(this).apply {
+            text = "Copy"
+            isAllCaps = false
+            textSize = 12f
+            isSingleLine = true
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            minimumHeight = dp(38)
+            minHeight = dp(38)
+            minimumWidth = 0
+            minWidth = 0
+            stateListAnimator = null
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            background = squircleBackground(COLOR_SURFACE_ALT, 14)
+            setTextColor(COLOR_TEXT_PRIMARY)
+            setOnClickListener { copyCurrentUrl() }
+        }
+
+        bar.addView(urlText)
+        bar.addView(copyBtn)
+        return bar to urlText
     }
 
     private fun renderFileViews() {
