@@ -1,7 +1,9 @@
 package dev.quickapk.receiver
 
+import android.Manifest
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -39,18 +41,18 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.util.Locale
 import java.util.concurrent.Executors
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), TransferHub.Listener {
 
     private enum class ActiveTab { RECEIVE, SEND, APKS, OTHER }
 
     private val worker = Executors.newSingleThreadExecutor()
-    private lateinit var server: LocalApkServer
-    private lateinit var quickShareEmulator: QuickShareEmulator
 
     private var activeTab: ActiveTab = ActiveTab.RECEIVE
     private var cachedFiles: List<SavedApk> = emptyList()
     private var currentLocalUrl: String? = null
     private var pendingInstallAfterPermission: SavedApk? = null
+    private var requestDialog: AlertDialog? = null
+    private var requestDialogId: Int? = null
 
     private lateinit var tabReceiveBtn: Button
     private lateinit var tabSendBtn: Button
@@ -66,6 +68,8 @@ class MainActivity : Activity() {
     private lateinit var quickShareStatusView: TextView
     private lateinit var receiveUrlView: TextView
     private lateinit var receiveQrImageView: ImageView
+    private lateinit var receivePinView: TextView
+    private lateinit var sendPinView: TextView
     private lateinit var sendUrlView: TextView
     private lateinit var sendQrImageView: ImageView
     private lateinit var downloadUrlInput: EditText
@@ -79,70 +83,84 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(buildRootView())
 
-        // 1. Start Google Quick Share LAN Receiver Emulator (_FC9F5ED42C8A._tcp.)
-        quickShareEmulator = QuickShareEmulator(
-            context = this,
-            deviceName = "Car Radio",
-            onStatus = { msg ->
-                runOnUiThread {
-                    quickShareStatusView.text = msg
-                }
-            },
-            onFileReceived = { saved ->
-                val all = ApkStore.listSaved(this)
-                runOnUiThread {
-                    statusView.text = "Received ${saved.displayName} via Quick Share"
-                    cachedFiles = all
-                    renderFileViews()
-                    if (saved.isApk && autoInstallSwitch.isChecked) {
-                        launchInstaller(saved)
-                    }
-                }
-            }
-        )
-        quickShareEmulator.start()
-
-        // 2. Start Backup Local Wi-Fi / Hotspot QR Code HTTP Receiver & Download Portal
-        server = LocalApkServer(
-            context = this,
-            onApkReceived = { saved ->
-                val all = ApkStore.listSaved(this)
-                runOnUiThread {
-                    statusView.text = "Received ${saved.displayName} over Wi-Fi"
-                    cachedFiles = all
-                    renderFileViews()
-                    if (saved.isApk && autoInstallSwitch.isChecked) {
-                        launchInstaller(saved)
-                    }
-                }
-            },
-            onUploadProgress = { name, received, total ->
-                val pct = ((received * 100) / total.coerceAtLeast(1L)).toInt()
-                runOnUiThread {
-                    statusView.text = "Receiving $name · $pct%"
-                }
-            }
-        )
-        server.start()
-
+        TransferHub.addListener(this)
         updateTabVisuals()
+        onStatusChanged()
         updateConnectionBanner()
         refreshList()
-        handleIncomingIntent(intent)
+        askForNotifications()
+
+        // After rotation, or when reopened from Recents, the intent was already handled.
+        val fromHistory = (intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (savedInstanceState == null && !fromHistory) handleIncomingIntent(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        TransferService.start(this)
+        TransferHub.uiVisible = true
+    }
+
+    override fun onStop() {
+        TransferHub.uiVisible = false
+        dismissRequestDialog()
+        super.onStop()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
-        if (::radarView.isInitialized) {
-            radarView.stopPulse()
-        }
-        if (::quickShareEmulator.isInitialized) {
-            quickShareEmulator.stop()
-        }
-        if (::server.isInitialized) {
-            server.stop()
-        }
+        TransferHub.removeListener(this)
+        radarView.stopPulse()
         worker.shutdownNow()
+        super.onDestroy()
+    }
+
+    override fun onStatusChanged() {
+        statusView.text = TransferHub.status
+        quickShareStatusView.text = TransferHub.quickShareStatus
+    }
+
+    override fun onReceiverStateChanged() = updateConnectionBanner()
+
+    override fun onFileSaved(saved: SavedApk, offerInstall: Boolean) {
+        refreshList()
+        if (offerInstall && saved.isApk && autoInstallSwitch.isChecked && TransferHub.uiVisible) {
+            launchInstaller(saved)
+        }
+    }
+
+    override fun onRequestsChanged() {
+        val request = if (TransferHub.uiVisible) TransferHub.pendingRequests().firstOrNull() else null
+        if (request?.id == requestDialogId) return
+        dismissRequestDialog()
+        if (request == null) return
+
+        val names = request.fileNames.take(5).joinToString("\n") { "• $it" }
+        val more = if (request.fileNames.size > 5) "\n…and ${request.fileNames.size - 5} more" else ""
+        requestDialogId = request.id
+        requestDialog = AlertDialog.Builder(this)
+            .setTitle("Accept from ${request.senderName}?")
+            .setMessage(
+                "$names$more\n${formatSize(request.totalBytes)}\n\n" +
+                    "PIN ${request.pin} — it should match the one on the other device."
+            )
+            .setCancelable(false)
+            .setPositiveButton("Accept") { _, _ -> request.decide(true) }
+            .setNegativeButton("Decline") { _, _ -> request.decide(false) }
+            .show()
+    }
+
+    private fun dismissRequestDialog() {
+        requestDialog?.dismiss()
+        requestDialog = null
+        requestDialogId = null
+    }
+
+    private fun askForNotifications() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val prefs = TransferHub.prefs(this)
+        if (prefs.getBoolean(KEY_ASKED_NOTIFICATIONS, false)) return
+        prefs.edit().putBoolean(KEY_ASKED_NOTIFICATIONS, true).apply()
+        requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIFICATIONS)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -185,6 +203,10 @@ class MainActivity : Activity() {
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        if (incoming.action == ACTION_OPEN_SAVED) {
+            openSavedFile(incoming.getStringExtra(EXTRA_FILE_NAME))
+            return
+        }
         val uris = when (incoming.action) {
             Intent.ACTION_VIEW -> listOfNotNull(incoming.data)
             Intent.ACTION_SEND -> listOfNotNull(
@@ -201,45 +223,63 @@ class MainActivity : Activity() {
         importUris(uris)
     }
 
-    private fun importUris(uris: List<Uri>) {
-        statusView.text = "Importing ${uris.size} file(s)..."
+    /** Opened from a "Received ..." notification. */
+    private fun openSavedFile(fileName: String?) {
         worker.execute {
-            val saved = uris.mapNotNull { uri ->
-                runCatching { ApkStore.importFromUri(this, uri) }.getOrNull()
-            }
-            val all = ApkStore.listSaved(this)
+            val item = ApkStore.listSaved(this).firstOrNull { it.file.name == fileName }
             runOnUiThread {
-                cachedFiles = all
-                if (saved.isEmpty()) {
-                    statusView.text = "Could not read incoming file."
-                } else {
-                    val first = saved.first()
-                    statusView.text = "Added ${first.displayName}"
-                    if (first.isApk && autoInstallSwitch.isChecked && activeTab == ActiveTab.RECEIVE) {
-                        launchInstaller(first)
-                    }
+                if (item == null || isDestroyed) return@runOnUiThread
+                selectTab(if (item.isApk) ActiveTab.APKS else ActiveTab.OTHER)
+                if (item.isApk) launchInstaller(item)
+            }
+        }
+    }
+
+    private fun importUris(uris: List<Uri>) {
+        val app = applicationContext
+        val offerInstall = activeTab == ActiveTab.RECEIVE
+        TransferHub.postStatus("Importing ${uris.size} file(s)...")
+        TransferHub.runTransfer {
+            val saved = uris.mapNotNull { uri ->
+                runCatching { ApkStore.importFromUri(app, uri) }.getOrNull()
+            }
+            TransferHub.postStatus(
+                when {
+                    saved.isEmpty() -> "Could not read incoming file."
+                    saved.size < uris.size -> "Added ${saved.size} of ${uris.size} files"
+                    saved.size == 1 -> "Added ${saved.first().displayName}"
+                    else -> "Added ${saved.size} files"
                 }
-                renderFileViews()
+            )
+            saved.forEachIndexed { i, item ->
+                TransferHub.postFileSaved(item, offerInstall = offerInstall && i == 0)
             }
         }
     }
 
     private fun updateConnectionBanner() {
         val ip = LocalApkServer.getLocalIpv4Address()
-        if (ip == null) {
+        val port = TransferHub.serverPort
+        if (ip == null || port == null) {
             currentLocalUrl = null
-            val msg = "Connect to phone hotspot (offline works)"
+            val msg = if (port == null) "Receiver is off — tap Refresh" else "Connect to phone hotspot (offline works)"
             receiveUrlView.text = msg
             sendUrlView.text = msg
+            receivePinView.text = ""
+            sendPinView.text = ""
             receiveQrImageView.visibility = View.GONE
             sendQrImageView.visibility = View.GONE
             return
         }
-        val url = "http://$ip:${server.port}"
-        currentLocalUrl = url
-        receiveUrlView.text = url
-        sendUrlView.text = url
-        val qrBmp = generateQrBitmap(url, dp(152))
+        val pin = TransferHub.pin(this)
+        val address = "http://$ip:$port"
+        val urlWithPin = "$address/?pin=$pin"
+        currentLocalUrl = urlWithPin
+        receiveUrlView.text = address
+        sendUrlView.text = address
+        receivePinView.text = "PIN $pin"
+        sendPinView.text = "PIN $pin"
+        val qrBmp = generateQrBitmap(urlWithPin, dp(152))
         receiveQrImageView.visibility = View.VISIBLE
         receiveQrImageView.setImageBitmap(qrBmp)
         sendQrImageView.visibility = View.VISIBLE
@@ -254,7 +294,7 @@ class MainActivity : Activity() {
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("QuickAPK URL", url))
-        Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, "Copied link with PIN", Toast.LENGTH_SHORT).show()
     }
 
     private fun generateQrBitmap(content: String, sizePx: Int): Bitmap {
@@ -351,45 +391,37 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Enter a file URL first.", Toast.LENGTH_SHORT).show()
             return
         }
-        statusView.text = "Downloading from $trimmed..."
-        worker.execute {
-            val result = runCatching {
-                ApkStore.downloadFromUrl(this, trimmed) { received, total ->
-                    runOnUiThread {
-                        statusView.text = if (total > 0) {
+        val app = applicationContext
+        downloadUrlInput.text?.clear()
+        TransferHub.postStatus("Downloading from $trimmed...")
+        TransferHub.runTransfer {
+            runCatching {
+                ApkStore.downloadFromUrl(app, trimmed) { received, total ->
+                    TransferHub.postStatus(
+                        if (total > 0) {
                             val pct = ((received * 100) / total).toInt().coerceIn(0, 100)
                             "Downloading from URL · $pct%"
                         } else {
-                            val mb = String.format(Locale.US, "%.2f MB", received / (1024.0 * 1024.0))
-                            "Downloading from URL · $mb"
+                            "Downloading from URL · ${formatSize(received)}"
                         }
-                    }
+                    )
                 }
-            }
-            val all = ApkStore.listSaved(this)
-            runOnUiThread {
-                cachedFiles = all
-                result.onSuccess { saved ->
-                    downloadUrlInput.text?.clear()
-                    statusView.text = "Downloaded ${saved.displayName}"
-                    renderFileViews()
-                    if (saved.isApk && autoInstallSwitch.isChecked) {
-                        launchInstaller(saved)
-                    }
-                }.onFailure { err ->
-                    statusView.text = "Download failed: ${err.message ?: "check URL and Wi-Fi"}"
-                }
+            }.onSuccess { saved ->
+                TransferHub.postStatus("Downloaded ${saved.displayName}")
+                TransferHub.postFileSaved(saved, offerInstall = true)
+            }.onFailure { err ->
+                TransferHub.postStatus("Download failed: ${err.message ?: "check URL and Wi-Fi"}")
             }
         }
     }
 
     private fun deleteItem(item: SavedApk) {
         worker.execute {
-            ApkStore.delete(item)
+            ApkStore.delete(this, item)
             val remaining = ApkStore.listSaved(this)
             runOnUiThread {
                 cachedFiles = remaining
-                statusView.text = "Removed ${item.displayName}"
+                TransferHub.postStatus("Removed ${item.displayName}")
                 renderFileViews()
             }
         }
@@ -452,12 +484,10 @@ class MainActivity : Activity() {
         titleCol.addView(subtitle)
 
         val refreshBtn = createOneUiButton("Refresh", style = BtnStyle.TONAL) {
+            TransferService.start(this, TransferService.ACTION_REANNOUNCE)
             updateConnectionBanner()
-            if (::quickShareEmulator.isInitialized) {
-                quickShareEmulator.reannounce()
-            }
             refreshList()
-            statusView.text = "Network and Quick Share broadcast refreshed"
+            TransferHub.postStatus("Network and Quick Share broadcast refreshed")
         }
 
         headerRow.addView(titleCol)
@@ -488,7 +518,7 @@ class MainActivity : Activity() {
 
         // Live activity bar
         statusView = TextView(this).apply {
-            text = "Ready to receive .apk apps or any other files over Quick Share or Wi-Fi"
+            text = TransferHub.status
             textSize = 13f
             setTextColor(COLOR_TEXT_SECONDARY)
             setPadding(dp(6), 0, dp(6), dp(14))
@@ -619,7 +649,10 @@ class MainActivity : Activity() {
         })
 
         autoInstallSwitch = Switch(this).apply {
-            isChecked = true
+            isChecked = TransferHub.prefs(context).getBoolean(KEY_AUTO_INSTALL, true)
+            setOnCheckedChangeListener { _, checked ->
+                TransferHub.prefs(context).edit().putBoolean(KEY_AUTO_INSTALL, checked).apply()
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 thumbTintList = ColorStateList.valueOf(Color.WHITE)
                 trackTintList = ColorStateList(
@@ -697,6 +730,20 @@ class MainActivity : Activity() {
         receiveUrlView = receiveUrlText
         fallbackCard.addView(receiveUrlBar)
 
+        val pinRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, 0, dp(14))
+        }
+        receivePinView = buildPinView().apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        pinRow.addView(receivePinView)
+        pinRow.addView(createOneUiButton("New PIN", style = BtnStyle.TONAL) {
+            TransferService.start(this, TransferService.ACTION_RENEW_PIN)
+        })
+        fallbackCard.addView(pinRow)
+
         downloadUrlInput = EditText(this).apply {
             hint = "Paste URL to download (.apk, .zip, .mp3…)"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
@@ -766,6 +813,8 @@ class MainActivity : Activity() {
         val (sendUrlBar, sendUrlText) = buildCopyableUrlBar()
         sendUrlView = sendUrlText
         sendCard.addView(sendUrlBar)
+        sendPinView = buildPinView().apply { setPadding(0, 0, 0, dp(16)) }
+        sendCard.addView(sendPinView)
 
         val btnRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -789,6 +838,18 @@ class MainActivity : Activity() {
 
         wrap.addView(sendCard)
         return wrap
+    }
+
+    private fun buildPinView(): TextView = TextView(this).apply {
+        textSize = 18f
+        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+        setTextColor(COLOR_TEXT_PRIMARY)
+    }
+
+    private fun formatSize(bytes: Long): String = if (bytes < 1024 * 1024) {
+        String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    } else {
+        String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
     }
 
     private fun buildCopyableUrlBar(): Pair<LinearLayout, TextView> {
@@ -979,11 +1040,7 @@ class MainActivity : Activity() {
             setTextColor(COLOR_TEXT_PRIMARY)
         })
 
-        val sizeLabel = if (item.sizeBytes < 1024 * 1024) {
-            String.format(Locale.US, "%.1f KB", item.sizeBytes / 1024.0)
-        } else {
-            String.format(Locale.US, "%.2f MB", item.sizeBytes / (1024.0 * 1024.0))
-        }
+        val sizeLabel = formatSize(item.sizeBytes)
         val metaText = buildString {
             if (item.isApk) {
                 append(item.packageName ?: "Android package")
@@ -1170,7 +1227,12 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        const val ACTION_OPEN_SAVED = "dev.quickapk.receiver.OPEN_SAVED"
+        const val EXTRA_FILE_NAME = "file_name"
         private const val REQ_PICK_FILE = 1001
+        private const val REQ_NOTIFICATIONS = 1002
+        private const val KEY_AUTO_INSTALL = "auto_install"
+        private const val KEY_ASKED_NOTIFICATIONS = "asked_notifications"
         private val COLOR_BG = Color.parseColor("#080A0F")
         private val COLOR_SURFACE = Color.parseColor("#151923")
         private val COLOR_SURFACE_ALT = Color.parseColor("#222838")

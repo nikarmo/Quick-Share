@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalApkServer(
     private val context: Context,
+    @Volatile var pin: AccessPin,
     private val onApkReceived: (SavedApk) -> Unit,
     private val onUploadProgress: (fileName: String, receivedBytes: Long, totalBytes: Long) -> Unit,
 ) {
@@ -84,6 +85,30 @@ class LocalApkServer(
 
             val pathOnly = rawTarget.substringBefore('?')
             val query = rawTarget.substringAfter('?', "")
+
+            // The page itself and the QuickAPK installer are public; stored files are not.
+            val isPrivate = pathOnly == "/api/files" || pathOnly == "/upload" ||
+                pathOnly.startsWith("/download/")
+            if (isPrivate) {
+                val address = client.inetAddress?.hostAddress.orEmpty()
+                when (pin.check(parseQueryParam(query, "pin"), address)) {
+                    AccessPin.Result.OK -> Unit
+                    AccessPin.Result.WRONG -> {
+                        writeResponse(
+                            output, 401, "Unauthorized", "application/json",
+                            """{"ok":false,"error":"Wrong PIN"}""".toByteArray()
+                        )
+                        return
+                    }
+                    AccessPin.Result.LOCKED -> {
+                        writeResponse(
+                            output, 429, "Too Many Requests", "application/json",
+                            """{"ok":false,"error":"Too many wrong PINs"}""".toByteArray()
+                        )
+                        return
+                    }
+                }
+            }
 
             when {
                 method == "GET" && (pathOnly == "/" || pathOnly == "/index.html") -> {
@@ -251,13 +276,13 @@ class LocalApkServer(
             ?.ifBlank { null }
             ?: "transferred_file"
 
-        val destFile = ApkStore.createDestinationFile(context, fileName)
+        val incoming = ApkStore.createIncomingFile(context, fileName)
         try {
             val buffer = ByteArray(64 * 1024)
             var received = 0L
             var lastReported = 0L
 
-            destFile.outputStream().use { out ->
+            incoming.outputStream().use { out ->
                 while (received < contentLength) {
                     val toRead = minOf(buffer.size.toLong(), contentLength - received).toInt()
                     val read = input.read(buffer, 0, toRead)
@@ -272,7 +297,6 @@ class LocalApkServer(
             }
 
             if (received < contentLength) {
-                destFile.delete()
                 writeResponse(
                     output,
                     400,
@@ -283,14 +307,13 @@ class LocalApkServer(
                 return
             }
 
-            val saved = ApkStore.inspectSavedFile(context, destFile)
+            val saved = ApkStore.commitIncoming(context, incoming)
             onApkReceived(saved)
 
             val escapedName = escapeJson(saved.displayName)
             val json = """{"ok":true,"name":"$escapedName","size":${saved.sizeBytes}}"""
             writeResponse(output, 200, "OK", "application/json", json.toByteArray(StandardCharsets.UTF_8))
         } catch (e: Exception) {
-            destFile.delete()
             val msg = escapeJson(e.message ?: "Upload failed")
             writeResponse(
                 output,
@@ -299,6 +322,8 @@ class LocalApkServer(
                 "application/json",
                 """{"ok":false,"error":"$msg"}""".toByteArray(StandardCharsets.UTF_8)
             )
+        } finally {
+            incoming.delete()
         }
     }
 
@@ -441,6 +466,12 @@ class LocalApkServer(
   .btn-tonal { background: #222838; color: #f5f7fb; margin-top: 10px; }
   .btn:disabled { opacity: 0.5; }
   input[type=file] { display: none; }
+  [hidden] { display: none !important; }
+  .pin {
+    width: 100%; min-height: 56px; margin-bottom: 12px; border-radius: 18px;
+    border: 1px solid #232938; background: #0d1017; color: #f5f7fb;
+    font-size: 24px; font-weight: 700; letter-spacing: 0.3em; text-align: center;
+  }
   .bar-bg { margin-top: 16px; height: 8px; border-radius: 999px; background: #222838; overflow: hidden; display: none; }
   .bar { height: 100%; width: 0%; background: #2b7fff; transition: width 0.1s linear; }
   .log { margin-top: 12px; font-size: 13px; color: #9ba5b8; white-space: pre-wrap; }
@@ -480,6 +511,14 @@ class LocalApkServer(
       </div>
     </div>
 
+    <form id="pinCard" class="card" hidden>
+      <h2>Enter the PIN</h2>
+      <p style="margin-bottom:14px">It is shown under the address in QuickAPK on the other device.</p>
+      <input id="pinInput" class="pin" aria-label="PIN" inputmode="numeric" autocomplete="off" maxlength="6" />
+      <button class="btn" type="submit">Unlock</button>
+      <div id="pinLog" class="log" role="alert"></div>
+    </form>
+
     <div class="card">
       <div class="card-head">
         <div class="icon-circle" aria-hidden="true">
@@ -493,14 +532,16 @@ class LocalApkServer(
       <a id="ownApkBtn" class="btn" href="/quickapk.apk" download="QuickAPK.apk">Download QuickAPK.apk</a>
       <a class="btn btn-tonal" href="/fallback.html" download="quickapk-fallback.html">Save Offline Page (.html)</a>
 
+      <div id="filesArea" hidden>
       <div class="tabs">
         <button id="tabApk" class="tab active" type="button">APKs (0)</button>
         <button id="tabOther" class="tab" type="button">Other files (0)</button>
       </div>
       <div id="fileList" class="list"><div class="empty">Checking files...</div></div>
+      </div>
     </div>
 
-    <div class="card">
+    <div id="uploadCard" class="card" hidden>
       <div class="card-head">
         <div class="icon-circle" aria-hidden="true">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -526,6 +567,39 @@ class LocalApkServer(
   const ownApkBtn = document.getElementById('ownApkBtn');
   const tabApk = document.getElementById('tabApk');
   const tabOther = document.getElementById('tabOther');
+
+  const pinCard = document.getElementById('pinCard');
+  const pinInput = document.getElementById('pinInput');
+  const pinLog = document.getElementById('pinLog');
+  const filesArea = document.getElementById('filesArea');
+  const uploadCard = document.getElementById('uploadCard');
+
+  // The QR code carries the PIN; move it out of the address bar and keep it for this tab.
+  let pin = new URLSearchParams(location.search).get('pin') || '';
+  try {
+    if (pin) sessionStorage.setItem('pin', pin);
+    else pin = sessionStorage.getItem('pin') || '';
+  } catch {}
+  if (location.search) history.replaceState(null, '', location.pathname);
+
+  function withPin(url) {
+    return url + (url.includes('?') ? '&' : '?') + 'pin=' + encodeURIComponent(pin);
+  }
+
+  function setLocked(locked, message) {
+    pinCard.hidden = !locked;
+    filesArea.hidden = locked;
+    uploadCard.hidden = locked;
+    pinLog.textContent = message || '';
+    if (locked) pinInput.focus();
+  }
+
+  pinCard.onsubmit = (e) => {
+    e.preventDefault();
+    pin = pinInput.value.trim();
+    pinInput.value = '';
+    loadFiles();
+  };
 
   let activeTab = 'apk';
   let allFiles = [];
@@ -581,7 +655,7 @@ class LocalApkServer(
 
       const dl = document.createElement('a');
       dl.className = 'dl';
-      dl.href = f.url;
+      dl.href = withPin(f.url);
       dl.setAttribute('download', f.name);
       dl.textContent = 'Download';
 
@@ -597,12 +671,22 @@ class LocalApkServer(
 
   async function loadFiles() {
     try {
-      const res = await fetch('/api/files', { cache: 'no-store' });
+      const res = await fetch(withPin('/api/files'), { cache: 'no-store' });
+      if (res.status === 401 || res.status === 429) {
+        const message = res.status === 429 ? 'Too many wrong PINs. Wait a minute.' : (pin ? 'Wrong PIN.' : '');
+        pin = '';
+        try { sessionStorage.removeItem('pin'); } catch {}
+        setLocked(true, message);
+        return;
+      }
+      try { sessionStorage.setItem('pin', pin); } catch {}
+      setLocked(false);
       const data = await res.json();
       if (!data.hasOwnApk) ownApkBtn.style.display = 'none';
       allFiles = data.files || [];
       renderFiles();
     } catch {
+      filesArea.hidden = false;
       fileList.innerHTML = '<div class="empty">Could not load file list.</div>';
     }
   }
@@ -635,7 +719,7 @@ class LocalApkServer(
   function uploadOne(file) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/upload?name=' + encodeURIComponent(file.name), true);
+      xhr.open('POST', withPin('/upload?name=' + encodeURIComponent(file.name)), true);
       xhr.upload.onprogress = (e) => {
         if (e.lengthComputable) {
           bar.style.width = Math.round((e.loaded / e.total) * 100) + '%';
@@ -643,7 +727,10 @@ class LocalApkServer(
       };
       xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) resolve();
-        else reject(new Error('HTTP ' + xhr.status));
+        else {
+          if (xhr.status === 401) loadFiles();
+          reject(new Error('HTTP ' + xhr.status));
+        }
       };
       xhr.onerror = () => reject(new Error('Connection interrupted'));
       xhr.send(file);

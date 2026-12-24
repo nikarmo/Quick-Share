@@ -32,7 +32,7 @@ jobs:
             FILE_VERSION="v${BASE_VERSION}"
           else
             IS_TAG="false"
-            BASE_VERSION="$(node -p "require('./package.json').version || '1.0.0'")"
+            BASE_VERSION="$(tr -d '[:space:]' < android/version.txt)"
             VERSION_NAME="${BASE_VERSION}+b${RUN_NUM}"
             FILE_VERSION="v${BASE_VERSION}-b${RUN_NUM}"
           fi
@@ -55,6 +55,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: '8.9'
+
+      - name: Run unit tests
+        working-directory: android
+        run: gradle testDebugUnitTest --no-daemon
 
       - name: Build Debug APK
         working-directory: android
