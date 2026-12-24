@@ -4,6 +4,9 @@ plugins {
 }
 
 val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+val appVersionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: (100 + ciRunNumber)
+val appVersionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
+    ?: "1.0.0+b$ciRunNumber"
 
 android {
     namespace = "dev.quickapk.receiver"
@@ -13,8 +16,8 @@ android {
         applicationId = "dev.quickapk.receiver"
         minSdk = 21
         targetSdk = 35
-        versionCode = 10 + ciRunNumber
-        versionName = "1.0.$ciRunNumber"
+        versionCode = appVersionCode
+        versionName = appVersionName
     }
 
     signingConfigs {

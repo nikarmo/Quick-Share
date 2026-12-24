@@ -24,6 +24,33 @@ jobs:
         with:
           node-version: 24
 
+      - name: Compute app version (SemVer + build number)
+        id: version
+        run: |
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((100 + RUN_NUM))
+          BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_TAG="true"
+            BASE_VERSION="${GITHUB_REF#refs/tags/v}"
+            VERSION_NAME="${BASE_VERSION}"
+            FILE_VERSION="v${BASE_VERSION}"
+          else
+            IS_TAG="false"
+            BASE_VERSION="$(node -p "require('./package.json').version || '1.0.0'")"
+            VERSION_NAME="${BASE_VERSION}+b${RUN_NUM}"
+            FILE_VERSION="v${BASE_VERSION}-b${RUN_NUM}"
+          fi
+
+          echo "is_tag=${IS_TAG}" >> "$GITHUB_OUTPUT"
+          echo "base_version=${BASE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "run_num=${RUN_NUM}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "file_version=${FILE_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
       - name: Install dependencies
         run: |
           if [ -f package-lock.json ]; then
@@ -39,6 +66,10 @@ jobs:
       - name: Build PWA
         env:
           VITE_BASE_PATH: ${{ steps.pages.outputs.base_path }}/
+          VITE_APP_VERSION: ${{ steps.version.outputs.base_version }}
+          VITE_APP_BUILD: ${{ steps.version.outputs.run_num }}
+          VITE_APP_BUILD_DATE: ${{ steps.version.outputs.build_date }}
+          VITE_APP_IS_TAG: ${{ steps.version.outputs.is_tag }}
         run: npm run build
 
       - name: Upload Pages artifact

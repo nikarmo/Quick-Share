@@ -12,8 +12,28 @@ export default defineConfig(() => {
       ? '/'
       : `/${rawBase.replace(/^\/+|\/+$/g, '')}/`;
 
+  const pkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, 'package.json'), 'utf-8')) as {
+    version?: string;
+  };
+  const githubRef = process.env.GITHUB_REF || '';
+  const isReleaseTag =
+    process.env.VITE_APP_IS_TAG === 'true' || githubRef.startsWith('refs/tags/v');
+  const tagVersion = githubRef.startsWith('refs/tags/v')
+    ? githubRef.slice('refs/tags/v'.length)
+    : '';
+  const appVersion =
+    process.env.VITE_APP_VERSION || tagVersion || pkg.version || '1.0.0';
+  const appBuild = process.env.VITE_APP_BUILD || process.env.GITHUB_RUN_NUMBER || 'dev';
+  const appBuildDate = process.env.VITE_APP_BUILD_DATE || new Date().toISOString();
+
   return {
     base: normalizedBase,
+    define: {
+      APP_VERSION: JSON.stringify(appVersion),
+      APP_BUILD: JSON.stringify(appBuild),
+      APP_BUILD_DATE: JSON.stringify(appBuildDate),
+      APP_IS_RELEASE_TAG: JSON.stringify(isReleaseTag),
+    },
     plugins: [
       react(),
       tailwindcss(),
