@@ -19,6 +19,7 @@ import java.net.URL
 import java.net.URLDecoder
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 data class SavedApk(
     val file: File,
@@ -39,25 +40,53 @@ object ApkStore {
     private fun storageDir(context: Context): File =
         File(context.filesDir, "received_apks").apply { mkdirs() }
 
-    fun createDestinationFile(context: Context, rawName: String): File {
-        val cleaned = rawName.trim().ifBlank { "received_file" }
-        val safeName = cleaned.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        return File(storageDir(context), "${System.currentTimeMillis()}_$safeName")
+    private var staleIncomingCleared = false
+    private var lastStamp = 0L
+
+    /** Unfinished transfers live here, so they never show up in [listSaved]. */
+    @Synchronized
+    private fun incomingDir(context: Context): File {
+        val dir = File(context.filesDir, "incoming").apply { mkdirs() }
+        if (!staleIncomingCleared) {
+            // First use in this process: anything here was cut off when the app was last killed.
+            staleIncomingCleared = true
+            dir.listFiles()?.forEach { it.delete() }
+        }
+        return dir
     }
 
-    fun inspectSavedFile(context: Context, file: File): SavedApk = inspectFile(context, file)
+    @Synchronized
+    private fun nextStamp(): Long {
+        lastStamp = maxOf(System.currentTimeMillis(), lastStamp + 1)
+        return lastStamp
+    }
+
+    /** Creates the target for a transfer. Call [commitIncoming] once every byte has arrived. */
+    fun createIncomingFile(context: Context, rawName: String): File {
+        val cleaned = rawName.trim().ifBlank { "received_file" }
+        val safeName = cleaned.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        return File(incomingDir(context), "${nextStamp()}_$safeName")
+    }
+
+    /** Publishes a completely received file. */
+    fun commitIncoming(context: Context, incoming: File): SavedApk {
+        val target = File(storageDir(context), incoming.name)
+        if (!incoming.renameTo(target)) error("Could not store ${incoming.name}")
+        return inspectFile(context, target)
+    }
 
     fun importFromUri(context: Context, uri: Uri): SavedApk {
-        val rawName = resolveDisplayName(context, uri)
-        val destFile = createDestinationFile(context, rawName)
-
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            destFile.outputStream().use { output ->
-                input.copyTo(output, bufferSize = 64 * 1024)
-            }
-        } ?: error("Could not read incoming file stream")
-
-        return inspectFile(context, destFile)
+        val incoming = createIncomingFile(context, resolveDisplayName(context, uri))
+        try {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                incoming.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 64 * 1024)
+                }
+            } ?: error("Could not read incoming file stream")
+            return commitIncoming(context, incoming)
+        } finally {
+            incoming.delete()
+        }
     }
 
     fun getOwnApkFile(context: Context): File? {
@@ -112,12 +141,12 @@ object ApkStore {
             } else {
                 conn.contentLength.toLong()
             }
-            val destFile = createDestinationFile(context, fileName)
+            val incoming = createIncomingFile(context, fileName)
             try {
+                var received = 0L
                 conn.inputStream.use { input ->
-                    destFile.outputStream().use { output ->
+                    incoming.outputStream().use { output ->
                         val buffer = ByteArray(64 * 1024)
-                        var received = 0L
                         var lastReported = 0L
                         while (true) {
                             val read = input.read(buffer)
@@ -131,14 +160,11 @@ object ApkStore {
                         }
                     }
                 }
-                if (destFile.length() <= 0L) {
-                    destFile.delete()
-                    error("Downloaded file was empty")
-                }
-                return inspectFile(context, destFile)
-            } catch (e: Exception) {
-                destFile.delete()
-                throw e
+                if (received <= 0L) error("Downloaded file was empty")
+                if (totalBytes > 0 && received != totalBytes) error("Download was cut off")
+                return commitIncoming(context, incoming)
+            } finally {
+                incoming.delete()
             }
         } finally {
             conn.disconnect()
@@ -159,7 +185,11 @@ object ApkStore {
         return files.map { inspectFile(context, it) }
     }
 
-    fun delete(apk: SavedApk): Boolean = apk.file.delete()
+    fun delete(context: Context, apk: SavedApk): Boolean {
+        inspected.remove(apk.file.name)
+        hashPrefs(context).edit().remove(apk.file.name).apply()
+        return apk.file.delete()
+    }
 
     fun saveCopyToDownloads(context: Context, item: SavedApk): Uri? {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -231,7 +261,29 @@ object ApkStore {
     private fun fileProviderUri(context: Context, file: File): Uri =
         FileProvider.getUriForFile(context, "${context.packageName}.apkprovider", file)
 
+    private val inspected = ConcurrentHashMap<String, SavedApk>()
+
+    private fun hashPrefs(context: Context) =
+        context.getSharedPreferences("sha256_cache", Context.MODE_PRIVATE)
+
+    /** Stored files never change, so each one is parsed once per process and hashed only once. */
     private fun inspectFile(context: Context, file: File): SavedApk {
+        inspected[file.name]
+            ?.takeIf { it.file == file && it.sizeBytes == file.length() && it.receivedAt == file.lastModified() }
+            ?.let { return it }
+        return readFileDetails(context, file).also { inspected[file.name] = it }
+    }
+
+    private fun cachedSha256(context: Context, file: File): String {
+        val prefs = hashPrefs(context)
+        val stamp = "${file.length()}:${file.lastModified()}:"
+        prefs.getString(file.name, null)
+            ?.takeIf { it.startsWith(stamp) }
+            ?.let { return it.removePrefix(stamp) }
+        return computeSha256(file).also { prefs.edit().putString(file.name, stamp + it).apply() }
+    }
+
+    private fun readFileDetails(context: Context, file: File): SavedApk {
         val cleanName = file.name.replaceFirst(Regex("^\\d+_"), "")
         val ext = cleanName.substringAfterLast('.', "").lowercase(Locale.US)
         val isApk = ext == "apk"
@@ -269,7 +321,7 @@ object ApkStore {
             packageName = pkgInfo?.packageName,
             versionName = pkgInfo?.versionName,
             versionCode = pkgInfo?.let { PackageInfoCompat.getLongVersionCode(it) },
-            sha256 = computeSha256(file),
+            sha256 = cachedSha256(context, file),
         )
     }
 

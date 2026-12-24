@@ -30,12 +30,17 @@ class QuickShareEmulator(
     private val deviceName: String = "Car Radio",
     private val onStatus: (String) -> Unit,
     private val onFileReceived: (SavedApk) -> Unit,
+    /** Blocks until the user decides; must call the given function regularly while waiting. */
+    private val requestApproval: (IncomingRequest, keepAlive: () -> Unit) -> Boolean,
 ) {
     private val running = AtomicBoolean(false)
     private val pool = Executors.newCachedThreadPool()
     private val random = SecureRandom()
 
     private var serverSocket: ServerSocket? = null
+    /** Port the receiver listens on, or null while it is stopped. */
+    val port: Int? get() = serverSocket?.localPort
+
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var multicastLock: WifiManager.MulticastLock? = null
@@ -269,6 +274,17 @@ class QuickShareEmulator(
                     writeFramed(output, crypto.encryptFrame(endChunk))
                 }
 
+                fun sendKeepAlive(isAck: Boolean) {
+                    val frame = ProtoWriter().apply {
+                        writeInt32(1, 1)
+                        writeMessage(2) {
+                            writeInt32(1, 5) // KEEP_ALIVE
+                            writeMessage(6) { writeBool(1, isAck) }
+                        }
+                    }.toByteArray()
+                    writeFramed(output, crypto.encryptFrame(frame))
+                }
+
                 while (running.get()) {
                     val encBytes = readFramed(input) ?: break
                     val plainOffline = crypto.decryptFrame(encBytes)
@@ -278,15 +294,10 @@ class QuickShareEmulator(
                     val v1Type = v1Fields.firstVarint(1)?.toInt() ?: continue
 
                     when (v1Type) {
-                        5 -> { // KEEP_ALIVE
-                            val ka = ProtoWriter().apply {
-                                writeInt32(1, 1)
-                                writeMessage(2) {
-                                    writeInt32(1, 5)
-                                    writeMessage(6) { writeBool(1, true) }
-                                }
-                            }.toByteArray()
-                            writeFramed(output, crypto.encryptFrame(ka))
+                        5 -> { // KEEP_ALIVE; acks need no answer
+                            val isAck = v1Fields.firstBytes(6)
+                                ?.let { ProtoReader.parse(it).firstVarint(1) } == 1L
+                            if (!isAck) sendKeepAlive(isAck = true)
                         }
                         6 -> { // DISCONNECTION
                             break
@@ -320,7 +331,9 @@ class QuickShareEmulator(
                                             sharingData = sharingData,
                                             senderName = senderName,
                                             incomingFiles = incomingFiles,
+                                            pin = crypto.authPin,
                                             sendFrame = ::sendEncryptedSharingFrame,
+                                            sendKeepAlive = { sendKeepAlive(isAck = false) },
                                         )
                                     }
                                 }
@@ -342,9 +355,11 @@ class QuickShareEmulator(
                                     meta.outStream?.flush()
                                     meta.outStream?.close()
                                     meta.outStream = null
+                                    if (meta.size > 0 && meta.receivedBytes != meta.size) {
+                                        error("${meta.name} arrived incomplete")
+                                    }
+                                    val saved = ApkStore.commitIncoming(context, meta.destFile)
                                     meta.completed = true
-
-                                    val saved = ApkStore.inspectSavedFile(context, meta.destFile)
                                     onFileReceived(saved)
                                     onStatus("Quick Share received ${saved.displayName} from $senderName")
                                 }
@@ -368,8 +383,10 @@ class QuickShareEmulator(
     private fun handleSharingFrame(
         sharingData: ByteArray,
         senderName: String,
+        pin: String,
         incomingFiles: MutableMap<Long, IncomingFileMeta>,
         sendFrame: (ByteArray) -> Unit,
+        sendKeepAlive: () -> Unit,
     ) {
         val frameFields = ProtoReader.parse(sharingData)
         val v1Bytes = frameFields.firstBytes(2) ?: return
@@ -406,31 +423,49 @@ class QuickShareEmulator(
             1 -> { // INTRODUCTION
                 val introBytes = v1Fields.firstBytes(2) ?: return
                 val introFields = ProtoReader.parse(introBytes)
-                val fileMetas = introFields.allBytes(1)
-                for (fmBytes in fileMetas) {
+                val offered = introFields.allBytes(1).mapNotNull { fmBytes ->
                     val fm = ProtoReader.parse(fmBytes)
                     val name = fm.firstBytes(1)?.toString(StandardCharsets.UTF_8) ?: "quickshare.apk"
-                    val payloadId = fm.firstVarint(3) ?: continue
-                    val size = fm.firstVarint(4) ?: 0L
-                    val destFile = ApkStore.createDestinationFile(context, name)
-                    incomingFiles[payloadId] = IncomingFileMeta(name, payloadId, size, destFile)
+                    val payloadId = fm.firstVarint(3) ?: return@mapNotNull null
+                    Triple(payloadId, name, fm.firstVarint(4) ?: 0L)
+                }
+                if (offered.isEmpty()) {
+                    // Text, links and Wi-Fi credentials are not supported.
+                    sendFrame(buildResponseFrame(RESPONSE_UNSUPPORTED))
+                    onStatus("Quick Share: $senderName sent something other than a file.")
+                    return
                 }
 
-                onStatus("Quick Share: accepting ${incomingFiles.size} file(s) from $senderName...")
+                onStatus("Quick Share: $senderName wants to send ${offered.size} file(s) (PIN $pin)")
+                val request = IncomingRequest(
+                    senderName = senderName,
+                    pin = pin,
+                    fileNames = offered.map { it.second },
+                    totalBytes = offered.sumOf { it.third },
+                )
+                if (!requestApproval(request, sendKeepAlive)) {
+                    sendFrame(buildResponseFrame(RESPONSE_REJECT))
+                    onStatus("Quick Share: declined files from $senderName")
+                    return
+                }
 
-                val acceptReply = ProtoWriter().apply {
-                    writeInt32(1, 1)
-                    writeMessage(2) {
-                        writeInt32(1, 2) // RESPONSE
-                        writeMessage(3) {
-                            writeInt32(1, 1) // ACCEPT
-                        }
-                    }
-                }.toByteArray()
-                sendFrame(acceptReply)
+                for ((payloadId, name, size) in offered) {
+                    val destFile = ApkStore.createIncomingFile(context, name)
+                    incomingFiles[payloadId] = IncomingFileMeta(name, payloadId, size, destFile)
+                }
+                onStatus("Quick Share: receiving ${offered.size} file(s) from $senderName...")
+                sendFrame(buildResponseFrame(RESPONSE_ACCEPT))
             }
         }
     }
+
+    private fun buildResponseFrame(status: Int): ByteArray = ProtoWriter().apply {
+        writeInt32(1, 1)
+        writeMessage(2) {
+            writeInt32(1, 2) // RESPONSE
+            writeMessage(3) { writeInt32(1, status) }
+        }
+    }.toByteArray()
 
     private fun extractP256Commitment(clientInitRaw: ByteArray): ByteArray? {
         val outer = ProtoReader.parse(clientInitRaw)
@@ -475,5 +510,12 @@ class QuickShareEmulator(
         output.writeInt(data.size)
         output.write(data)
         output.flush()
+    }
+
+    private companion object {
+        // ConnectionResponseFrame.Status in Google's sharing protocol
+        const val RESPONSE_ACCEPT = 1
+        const val RESPONSE_REJECT = 2
+        const val RESPONSE_UNSUPPORTED = 4
     }
 }

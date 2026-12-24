@@ -6,7 +6,7 @@ plugins {
 val ciRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 val appVersionCode = System.getenv("APP_VERSION_CODE")?.toIntOrNull() ?: (100 + ciRunNumber)
 val appVersionName = System.getenv("APP_VERSION_NAME")?.takeIf { it.isNotBlank() }
-    ?: "1.0.0+b$ciRunNumber"
+    ?: "${rootProject.file("version.txt").readText().trim()}+b$ciRunNumber"
 
 android {
     namespace = "dev.quickapk.receiver"
@@ -50,9 +50,16 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
 }
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.google.zxing:core:3.5.3")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
 }
