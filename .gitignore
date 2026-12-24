@@ -1,8 +1,9 @@
-node_modules/
 build/
-dist/
-coverage/
+.gradle/
+.kotlin/
+local.properties
+*.apk
+.idea/
 .DS_Store
 *.log
 .env*
-!.env.example

@@ -1,6 +1,0 @@
-{
-  "name": "QuickAPK",
-  "description": "Receive, verify, inspect, and install .apk files sent via Quick Share on Android 13, with a ready-to-build native Android 13 receiver project.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
