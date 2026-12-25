@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuickAPK</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center; justify-items: center; gap: 16px;
+    padding: 24px; box-sizing: border-box; text-align: center;
+    background: #080a0f; color: #f5f7fb; font-family: system-ui, sans-serif; }
+  h1, p { margin: 0; }
+  p { color: #9ba5b8; }
+  a { padding: 16px 28px; border-radius: 20px; background: #2b7fff; color: #fff; font-weight: 600; text-decoration: none; }
+</style>
+</head>
+<body>
+  <h1>QuickAPK</h1>
+  <p>Receive APKs and other files over Quick Share or Wi-Fi.</p>
+  <a href="QuickAPK.apk">Download for Android</a>
+  <p id="version"></p>
+<script>
+  fetch('version.json', { cache: 'no-store' })
+    .then((r) => r.json())
+    .then((v) => { document.getElementById('version').textContent = 'Version ' + v.versionName; })
+    .catch(() => {});
+</script>
+</body>
+</html>

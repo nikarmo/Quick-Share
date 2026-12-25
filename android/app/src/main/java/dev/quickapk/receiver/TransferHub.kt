@@ -15,6 +15,7 @@ object TransferHub {
         fun onStatusChanged() {}
         fun onReceiverStateChanged() {}
         fun onRequestsChanged() {}
+        fun onUpdateStateChanged() {}
         /** [saved] is already stored. [offerInstall] is true when it just arrived from outside. */
         fun onFileSaved(saved: SavedApk, offerInstall: Boolean) {}
     }
@@ -66,6 +67,8 @@ object TransferHub {
 
     fun postFileSaved(saved: SavedApk, offerInstall: Boolean) =
         notifyListeners { onFileSaved(saved, offerInstall) }
+
+    fun notifyUpdateStateChanged() = notifyListeners { onUpdateStateChanged() }
 
     fun pendingRequests(): List<IncomingRequest> = synchronized(requests) { requests.values.toList() }
 

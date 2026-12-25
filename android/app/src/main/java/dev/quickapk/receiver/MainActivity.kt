@@ -13,6 +13,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -38,6 +39,7 @@ import androidx.core.content.IntentCompat
 import androidx.core.widget.TextViewCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -50,9 +52,10 @@ class MainActivity : Activity(), TransferHub.Listener {
     private var activeTab: ActiveTab = ActiveTab.RECEIVE
     private var cachedFiles: List<SavedApk> = emptyList()
     private var currentLocalUrl: String? = null
-    private var pendingInstallAfterPermission: SavedApk? = null
+    private var pendingInstallAfterPermission: File? = null
     private var requestDialog: AlertDialog? = null
     private var requestDialogId: Int? = null
+    private var installWhenReady = false
 
     private lateinit var tabReceiveBtn: Button
     private lateinit var tabSendBtn: Button
@@ -75,6 +78,8 @@ class MainActivity : Activity(), TransferHub.Listener {
     private lateinit var downloadUrlInput: EditText
     private lateinit var statusView: TextView
     private lateinit var autoInstallSwitch: Switch
+    private lateinit var updateNotice: LinearLayout
+    private lateinit var updateCard: LinearLayout
     private lateinit var latestFileSlot: LinearLayout
     private lateinit var apksContainer: LinearLayout
     private lateinit var otherContainer: LinearLayout
@@ -86,6 +91,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         TransferHub.addListener(this)
         updateTabVisuals()
         onStatusChanged()
+        onUpdateStateChanged()
         updateConnectionBanner()
         refreshList()
         askForNotifications()
@@ -99,6 +105,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         super.onStart()
         TransferService.start(this)
         TransferHub.uiVisible = true
+        AppUpdater.onAppOpened(this)
     }
 
     override fun onStop() {
@@ -124,7 +131,7 @@ class MainActivity : Activity(), TransferHub.Listener {
     override fun onFileSaved(saved: SavedApk, offerInstall: Boolean) {
         refreshList()
         if (offerInstall && saved.isApk && autoInstallSwitch.isChecked && TransferHub.uiVisible) {
-            launchInstaller(saved)
+            launchInstaller(saved.file)
         }
     }
 
@@ -147,6 +154,86 @@ class MainActivity : Activity(), TransferHub.Listener {
             .setPositiveButton("Accept") { _, _ -> request.decide(true) }
             .setNegativeButton("Decline") { _, _ -> request.decide(false) }
             .show()
+    }
+
+    override fun onUpdateStateChanged() {
+        val state = AppUpdater.state
+        updateNotice.visibility = if (state.showNotice) View.VISIBLE else View.GONE
+        fillUpdateCard(updateNotice, state, isNotice = true)
+        fillUpdateCard(updateCard, state, isNotice = false)
+        // Android blocks opening the installer from the background; Update then opens it later.
+        if (installWhenReady && !state.busy) {
+            installWhenReady = false
+            if (state.apk != null && TransferHub.uiVisible) launchInstaller(state.apk)
+        }
+    }
+
+    private fun installUpdate() {
+        val ready = AppUpdater.state.apk
+        if (ready != null && ready.exists()) {
+            launchInstaller(ready)
+        } else {
+            installWhenReady = true
+            AppUpdater.download(this)
+        }
+    }
+
+    private fun fillUpdateCard(card: LinearLayout, state: AppUpdateState, isNotice: Boolean) {
+        val available = state.available
+        card.removeAllViews()
+        card.addView(TextView(this).apply {
+            text = if (isNotice) "New version: ${available?.versionName}" else "App updates"
+            textSize = 16f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD))
+            setTextColor(COLOR_TEXT_PRIMARY)
+        })
+        val details = buildList {
+            if (!isNotice) {
+                add("Installed: ${packageManager.getPackageInfo(packageName, 0).versionName}")
+                if (available != null) add("Available: ${available.versionName}")
+            }
+            updateStatusText(state)?.let { add(it) }
+        }
+        if (details.isNotEmpty()) {
+            card.addView(TextView(this).apply {
+                text = details.joinToString("\n")
+                textSize = 13f
+                setTextColor(COLOR_TEXT_SECONDARY)
+                setPadding(0, dp(4), 0, 0)
+            })
+        }
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        if (available == null) {
+            buttons.addView(createOneUiButton("Check for updates", BtnStyle.TONAL) { AppUpdater.check(this) })
+        } else {
+            buttons.addView(createOneUiButton("Update", BtnStyle.PRIMARY) { installUpdate() })
+            if (isNotice) {
+                buttons.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(8), 1) })
+                buttons.addView(createOneUiButton("Later", BtnStyle.TONAL) { AppUpdater.dismiss(this) })
+            }
+        }
+        for (i in 0 until buttons.childCount) {
+            buttons.getChildAt(i).apply {
+                isEnabled = !state.busy
+                alpha = if (state.busy) 0.5f else 1f
+            }
+        }
+        card.addView(buttons)
+    }
+
+    private fun updateStatusText(state: AppUpdateState): String? = when (state.step) {
+        UpdateStep.IDLE -> null
+        UpdateStep.CHECKING -> "Checking…"
+        UpdateStep.UP_TO_DATE -> "You have the latest version."
+        UpdateStep.OFFLINE -> "Could not check. This needs an internet connection."
+        UpdateStep.CHECK_FAILED -> "The update page is not working right now. Try again later."
+        UpdateStep.DOWNLOADING -> "Downloading… ${state.percent}%"
+        UpdateStep.READY -> "Downloaded. Confirm the installation in the Android window."
+        UpdateStep.FAILED -> "The update could not be downloaded. Try again."
     }
 
     private fun dismissRequestDialog() {
@@ -180,7 +267,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         }
         if (pending != null && canInstall) {
             pendingInstallAfterPermission = null
-            startActivity(ApkStore.buildInstallIntent(this, pending.file))
+            startActivity(ApkStore.buildInstallIntent(this, pending))
         }
     }
 
@@ -230,7 +317,7 @@ class MainActivity : Activity(), TransferHub.Listener {
             runOnUiThread {
                 if (item == null || isDestroyed) return@runOnUiThread
                 selectTab(if (item.isApk) ActiveTab.APKS else ActiveTab.OTHER)
-                if (item.isApk) launchInstaller(item)
+                if (item.isApk) launchInstaller(item.file)
             }
         }
     }
@@ -336,7 +423,7 @@ class MainActivity : Activity(), TransferHub.Listener {
 
     private fun openOrInstallItem(item: SavedApk) {
         if (item.isApk) {
-            launchInstaller(item)
+            launchInstaller(item.file)
         } else {
             runCatching {
                 startActivity(ApkStore.buildOpenIntent(this, item))
@@ -350,7 +437,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         }
     }
 
-    private fun launchInstaller(apk: SavedApk) {
+    private fun launchInstaller(apk: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             pendingInstallAfterPermission = apk
             Toast.makeText(
@@ -365,7 +452,7 @@ class MainActivity : Activity(), TransferHub.Listener {
             startActivity(intent)
             return
         }
-        startActivity(ApkStore.buildInstallIntent(this, apk.file))
+        startActivity(ApkStore.buildInstallIntent(this, apk))
     }
 
     private fun shareViaSystem(item: SavedApk) {
@@ -524,6 +611,9 @@ class MainActivity : Activity(), TransferHub.Listener {
             setPadding(dp(6), 0, dp(6), dp(14))
         }
         container.addView(statusView)
+
+        updateNotice = buildUpdateCard()
+        container.addView(updateNotice)
 
         // 1. RECEIVE TAB
         receiveSection = buildReceiveSection()
@@ -768,7 +858,19 @@ class MainActivity : Activity(), TransferHub.Listener {
 
         fallbackCard.addView(urlRow)
         wrap.addView(fallbackCard)
+        updateCard = buildUpdateCard()
+        wrap.addView(updateCard)
         return wrap
+    }
+
+    private fun buildUpdateCard(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = squircleBackground(COLOR_SURFACE, 28, strokeColor = COLOR_BORDER)
+        setPadding(dp(20), dp(18), dp(20), dp(18))
+        layoutParams = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { bottomMargin = dp(14) }
     }
 
     private fun buildSendSection(): LinearLayout {
@@ -1172,11 +1274,13 @@ class MainActivity : Activity(), TransferHub.Listener {
         }
         private val glyphPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f * context.resources.displayMetrics.density
+            strokeWidth = 2.5f * context.resources.displayMetrics.density
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
             color = Color.WHITE
         }
+
+        private val glyphPath = Path()
 
         private var phase = 0f
         private val animator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -1216,13 +1320,21 @@ class MainActivity : Activity(), TransferHub.Listener {
             canvas.drawCircle(cx, cy, coreR * 1.18f, haloPaint)
             canvas.drawCircle(cx, cy, coreR, corePaint)
 
-            val s = coreR * 0.36f
-            canvas.drawLine(cx - s, cy - s * 0.35f, cx + s, cy - s * 0.35f, glyphPaint)
-            canvas.drawLine(cx + s * 0.45f, cy - s * 0.85f, cx + s, cy - s * 0.35f, glyphPaint)
-            canvas.drawLine(cx + s * 0.45f, cy + s * 0.15f, cx + s, cy - s * 0.35f, glyphPaint)
-            canvas.drawLine(cx + s, cy + s * 0.45f, cx - s, cy + s * 0.45f, glyphPaint)
-            canvas.drawLine(cx - s * 0.45f, cy - s * 0.05f, cx - s, cy + s * 0.45f, glyphPaint)
-            canvas.drawLine(cx - s * 0.45f, cy + s * 0.95f, cx - s, cy + s * 0.45f, glyphPaint)
+            // Two opposite arrows, far enough apart that the heads stay clear of each other
+            val half = coreR * 0.46f
+            val gap = half * 0.56f
+            val head = half * 0.44f
+            glyphPath.rewind()
+            for (side in intArrayOf(1, -1)) {
+                val tip = cx + side * half
+                val y = cy - side * gap
+                glyphPath.moveTo(cx - side * half, y)
+                glyphPath.lineTo(tip, y)
+                glyphPath.moveTo(tip - side * head, y - head)
+                glyphPath.lineTo(tip, y)
+                glyphPath.lineTo(tip - side * head, y + head)
+            }
+            canvas.drawPath(glyphPath, glyphPaint)
         }
     }
 
