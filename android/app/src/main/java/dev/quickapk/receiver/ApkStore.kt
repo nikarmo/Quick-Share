@@ -14,6 +14,7 @@ import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import androidx.core.content.pm.PackageInfoCompat
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLDecoder
@@ -136,32 +137,9 @@ object ApkStore {
                 ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
             val fileName = headerName ?: pathName ?: "downloaded_file"
 
-            val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                conn.contentLengthLong
-            } else {
-                conn.contentLength.toLong()
-            }
             val incoming = createIncomingFile(context, fileName)
             try {
-                var received = 0L
-                conn.inputStream.use { input ->
-                    incoming.outputStream().use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var lastReported = 0L
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            received += read
-                            if (received - lastReported >= 256 * 1024 || (totalBytes > 0 && received >= totalBytes)) {
-                                lastReported = received
-                                onProgress(received, totalBytes)
-                            }
-                        }
-                    }
-                }
-                if (received <= 0L) error("Downloaded file was empty")
-                if (totalBytes > 0 && received != totalBytes) error("Download was cut off")
+                saveBody(conn, incoming, onProgress)
                 return commitIncoming(context, incoming)
             } finally {
                 incoming.delete()
@@ -169,6 +147,38 @@ object ApkStore {
         } finally {
             conn.disconnect()
         }
+    }
+
+    /** Streams the response to [target] and fails unless all of it arrived. */
+    fun saveBody(
+        conn: HttpURLConnection,
+        target: File,
+        onProgress: (receivedBytes: Long, totalBytes: Long) -> Unit,
+    ) {
+        val totalBytes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            conn.contentLengthLong
+        } else {
+            conn.contentLength.toLong()
+        }
+        var received = 0L
+        var lastReported = 0L
+        conn.inputStream.use { input ->
+            target.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    output.write(buffer, 0, read)
+                    received += read
+                    if (received - lastReported >= 256 * 1024 || received == totalBytes) {
+                        lastReported = received
+                        onProgress(received, totalBytes)
+                    }
+                }
+            }
+        }
+        if (received == 0L) throw IOException("Downloaded file was empty")
+        if (totalBytes > 0 && received != totalBytes) throw IOException("Download was cut off")
     }
 
     private fun parseFilenameFromDisposition(header: String?): String? {
