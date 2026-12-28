@@ -91,10 +91,17 @@ object TransferHub {
 
     fun runTransfer(block: () -> Unit) = transfers.execute(block)
 
-    fun pin(context: Context): String {
+    /** PIN for the web page, or null when the user turned it off. */
+    fun pin(context: Context): String? {
+        if (!isPinRequired(context)) return null
         val prefs = prefs(context)
         return prefs.getString(KEY_PIN, null) ?: renewPin(context)
     }
+
+    fun isPinRequired(context: Context): Boolean = prefs(context).getBoolean(KEY_PIN_REQUIRED, true)
+
+    fun setPinRequired(context: Context, required: Boolean) =
+        prefs(context).edit().putBoolean(KEY_PIN_REQUIRED, required).apply()
 
     fun renewPin(context: Context): String =
         AccessPin.generate().also { prefs(context).edit().putString(KEY_PIN, it).apply() }
@@ -111,6 +118,7 @@ object TransferHub {
     }
 
     private const val KEY_PIN = "web_pin"
+    private const val KEY_PIN_REQUIRED = "web_pin_required"
     private const val REQUEST_TIMEOUT_MS = 60_000L
     private const val KEEP_ALIVE_MS = 5_000L
 }
