@@ -45,7 +45,7 @@ class TransferService : Service(), TransferHub.Listener {
         )
         server = LocalApkServer(
             context = this,
-            pin = AccessPin(TransferHub.pin(this)),
+            pin = TransferHub.pin(this)?.let { AccessPin(it) },
             onApkReceived = { saved ->
                 TransferHub.postStatus("Received ${saved.displayName} over Wi-Fi")
                 onReceived(saved)
@@ -67,8 +67,7 @@ class TransferService : Service(), TransferHub.Listener {
         when (intent?.action) {
             ACTION_STOP -> stopSelf()
             ACTION_REANNOUNCE -> quickShare.reannounce()
-            ACTION_RENEW_PIN -> server.pin = AccessPin(TransferHub.renewPin(this))
-                .also { TransferHub.setServerPort(server.port) }
+            ACTION_PIN_CHANGED -> server.pin = TransferHub.pin(this)?.let { AccessPin(it) }
             ACTION_ACCEPT -> TransferHub.decide(intent.getIntExtra(EXTRA_REQUEST_ID, 0), true)
             ACTION_DECLINE -> TransferHub.decide(intent.getIntExtra(EXTRA_REQUEST_ID, 0), false)
         }
@@ -177,7 +176,7 @@ class TransferService : Service(), TransferHub.Listener {
 
     companion object {
         const val ACTION_REANNOUNCE = "dev.quickapk.receiver.REANNOUNCE"
-        const val ACTION_RENEW_PIN = "dev.quickapk.receiver.RENEW_PIN"
+        const val ACTION_PIN_CHANGED = "dev.quickapk.receiver.PIN_CHANGED"
         const val ACTION_STOP = "dev.quickapk.receiver.STOP"
         const val ACTION_ACCEPT = "dev.quickapk.receiver.ACCEPT"
         const val ACTION_DECLINE = "dev.quickapk.receiver.DECLINE"

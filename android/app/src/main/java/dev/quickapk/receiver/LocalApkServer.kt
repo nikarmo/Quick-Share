@@ -17,7 +17,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class LocalApkServer(
     private val context: Context,
-    @Volatile var pin: AccessPin,
+    /** Null lets anyone on the same network in. */
+    @Volatile var pin: AccessPin?,
     private val onApkReceived: (SavedApk) -> Unit,
     private val onUploadProgress: (fileName: String, receivedBytes: Long, totalBytes: Long) -> Unit,
 ) {
@@ -90,9 +91,18 @@ class LocalApkServer(
             val isPrivate = pathOnly == "/api/files" || pathOnly == "/upload" ||
                 pathOnly.startsWith("/download/")
             if (isPrivate) {
+                // Without a PIN, a website open in someone's browser could otherwise send files here.
+                val origin = headers["origin"]
+                if (origin != null && !origin.equals("http://${headers["host"]}", ignoreCase = true)) {
+                    writeResponse(
+                        output, 403, "Forbidden", "application/json",
+                        """{"ok":false,"error":"Other websites are not allowed"}""".toByteArray()
+                    )
+                    return
+                }
                 val address = client.inetAddress?.hostAddress.orEmpty()
-                when (pin.check(parseQueryParam(query, "pin"), address)) {
-                    AccessPin.Result.OK -> Unit
+                when (pin?.check(parseQueryParam(query, "pin"), address)) {
+                    null, AccessPin.Result.OK -> Unit
                     AccessPin.Result.WRONG -> {
                         writeResponse(
                             output, 401, "Unauthorized", "application/json",

@@ -73,6 +73,7 @@ class MainActivity : Activity(), TransferHub.Listener {
     private lateinit var receiveQrImageView: ImageView
     private lateinit var receivePinView: TextView
     private lateinit var sendPinView: TextView
+    private lateinit var pinRow: LinearLayout
     private lateinit var sendUrlView: TextView
     private lateinit var sendQrImageView: ImageView
     private lateinit var downloadUrlInput: EditText
@@ -352,21 +353,23 @@ class MainActivity : Activity(), TransferHub.Listener {
             val msg = if (port == null) "Receiver is off — tap Refresh" else "Connect to phone hotspot (offline works)"
             receiveUrlView.text = msg
             sendUrlView.text = msg
-            receivePinView.text = ""
-            sendPinView.text = ""
+            pinRow.visibility = View.GONE
+            sendPinView.visibility = View.GONE
             receiveQrImageView.visibility = View.GONE
             sendQrImageView.visibility = View.GONE
             return
         }
         val pin = TransferHub.pin(this)
         val address = "http://$ip:$port"
-        val urlWithPin = "$address/?pin=$pin"
-        currentLocalUrl = urlWithPin
+        val link = if (pin == null) address else "$address/?pin=$pin"
+        currentLocalUrl = link
         receiveUrlView.text = address
         sendUrlView.text = address
         receivePinView.text = "PIN $pin"
         sendPinView.text = "PIN $pin"
-        val qrBmp = generateQrBitmap(urlWithPin, dp(152))
+        pinRow.visibility = if (pin == null) View.GONE else View.VISIBLE
+        sendPinView.visibility = pinRow.visibility
+        val qrBmp = generateQrBitmap(link, dp(152))
         receiveQrImageView.visibility = View.VISIBLE
         receiveQrImageView.setImageBitmap(qrBmp)
         sendQrImageView.visibility = View.VISIBLE
@@ -381,7 +384,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         }
         val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         clipboard?.setPrimaryClip(ClipData.newPlainText("QuickAPK URL", url))
-        Toast.makeText(this, "Copied link with PIN", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, if (TransferHub.isPinRequired(this)) "Copied link with PIN" else "Copied link", Toast.LENGTH_SHORT).show()
     }
 
     private fun generateQrBitmap(content: String, sizePx: Int): Bitmap {
@@ -712,47 +715,14 @@ class MainActivity : Activity(), TransferHub.Listener {
             ).apply { bottomMargin = dp(14) }
         }
 
-        val switchRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
+        val (switchRow, installSwitch) = buildSwitchRow(
+            title = "Auto-open installer for APKs",
+            hint = "Only launches installer for .apk files; other files save quietly",
+            checked = TransferHub.prefs(this).getBoolean(KEY_AUTO_INSTALL, true),
+        ) { checked ->
+            TransferHub.prefs(this).edit().putBoolean(KEY_AUTO_INSTALL, checked).apply()
         }
-
-        val switchLabelCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        switchLabelCol.addView(TextView(this).apply {
-            text = "Auto-open installer for APKs"
-            textSize = 15f
-            setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
-            setTextColor(COLOR_TEXT_PRIMARY)
-        })
-        switchLabelCol.addView(TextView(this).apply {
-            text = "Only launches installer for .apk files; other files save quietly"
-            textSize = 12f
-            setTextColor(COLOR_TEXT_SECONDARY)
-            setPadding(0, dp(2), dp(12), 0)
-        })
-
-        autoInstallSwitch = Switch(this).apply {
-            isChecked = TransferHub.prefs(context).getBoolean(KEY_AUTO_INSTALL, true)
-            setOnCheckedChangeListener { _, checked ->
-                TransferHub.prefs(context).edit().putBoolean(KEY_AUTO_INSTALL, checked).apply()
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                thumbTintList = ColorStateList.valueOf(Color.WHITE)
-                trackTintList = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(COLOR_ACCENT, Color.parseColor("#333A4A"))
-                )
-            }
-        }
-        switchRow.addView(switchLabelCol)
-        switchRow.addView(autoInstallSwitch)
+        autoInstallSwitch = installSwitch
 
         heroCard.addView(radarView)
         heroCard.addView(deviceTitle)
@@ -820,7 +790,7 @@ class MainActivity : Activity(), TransferHub.Listener {
         receiveUrlView = receiveUrlText
         fallbackCard.addView(receiveUrlBar)
 
-        val pinRow = LinearLayout(this).apply {
+        pinRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), 0, 0, dp(14))
@@ -830,9 +800,21 @@ class MainActivity : Activity(), TransferHub.Listener {
         }
         pinRow.addView(receivePinView)
         pinRow.addView(createOneUiButton("New PIN", style = BtnStyle.TONAL) {
-            TransferService.start(this, TransferService.ACTION_RENEW_PIN)
+            TransferHub.renewPin(this)
+            applyPinChange()
         })
         fallbackCard.addView(pinRow)
+
+        val (requirePinRow, _) = buildSwitchRow(
+            title = "Require PIN",
+            hint = "When off, anyone on the same Wi-Fi can download your files and send new ones",
+            checked = TransferHub.isPinRequired(this),
+        ) { required ->
+            TransferHub.setPinRequired(this, required)
+            applyPinChange()
+        }
+        requirePinRow.setPadding(dp(14), 0, 0, dp(16))
+        fallbackCard.addView(requirePinRow)
 
         downloadUrlInput = EditText(this).apply {
             hint = "Paste URL to download (.apk, .zip, .mp3…)"
@@ -940,6 +922,61 @@ class MainActivity : Activity(), TransferHub.Listener {
 
         wrap.addView(sendCard)
         return wrap
+    }
+
+    private fun applyPinChange() {
+        // A stopped receiver reads the setting when it starts.
+        if (TransferHub.serverPort != null) {
+            TransferService.start(this, TransferService.ACTION_PIN_CHANGED)
+        }
+        updateConnectionBanner()
+    }
+
+    private fun buildSwitchRow(
+        title: String,
+        hint: String,
+        checked: Boolean,
+        onChange: (Boolean) -> Unit,
+    ): Pair<LinearLayout, Switch> {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val labels = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        labels.addView(TextView(this).apply {
+            text = title
+            textSize = 15f
+            setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+            setTextColor(COLOR_TEXT_PRIMARY)
+        })
+        labels.addView(TextView(this).apply {
+            text = hint
+            textSize = 12f
+            setTextColor(COLOR_TEXT_SECONDARY)
+            setPadding(0, dp(2), dp(12), 0)
+        })
+        val toggle = Switch(this).apply {
+            contentDescription = title
+            isChecked = checked
+            setOnCheckedChangeListener { _, value -> onChange(value) }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                thumbTintList = ColorStateList.valueOf(Color.WHITE)
+                trackTintList = ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(COLOR_ACCENT, Color.parseColor("#333A4A"))
+                )
+            }
+        }
+        row.addView(labels)
+        row.addView(toggle)
+        return row to toggle
     }
 
     private fun buildPinView(): TextView = TextView(this).apply {
